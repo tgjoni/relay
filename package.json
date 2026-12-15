@@ -16,7 +16,7 @@
     "rebuild": "electron-rebuild -f -w node-pty",
     "postinstall": "install-electron && (chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true)",
     "icon": "electron tools/render-icon.js",
-    "package": "node esbuild.mjs && electron-packager . Relay --platform=darwin --arch=x64 --icon=build/icon --out=release --overwrite --app-bundle-id=dev.relay.app --protocol=http --protocol-name=\"Web site URL\" --protocol=https --protocol-name=\"Secure web site URL\" --ignore=\"^/(src|design|research|release|build/icon.iconset|tools|\\.backup-[^/]*|\\.gitignore|\\.github|\\.nvmrc|esbuild\\.mjs|README\\.md|CLAUDE\\.md)\" --prune=true",
+    "package": "node esbuild.mjs && electron-packager . Relay --platform=darwin --arch=x64 --icon=build/icon --out=release --overwrite --app-bundle-id=dev.relay.app --protocol=http --protocol-name=\"Web site URL\" --protocol=https --protocol-name=\"Secure web site URL\" --ignore=\"^/(src|design|research|release|build/icon.iconset|tools|\\.backup-[^/]*|\\.gitignore|\\.github|\\.nvmrc|esbuild\\.mjs|README\\.md|CLAUDE\\.md)\" --prune=true --asar=false",
     "install-app": "npm run package && rm -rf /Applications/Relay.app && cp -R release/Relay-darwin-x64/Relay.app /Applications/Relay.app && echo installed to /Applications/Relay.app",
     "dev": "node esbuild.mjs && concurrently -k -n build,app \"node esbuild.mjs --watch\" \"electronmon .\""
   },

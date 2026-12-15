@@ -46,6 +46,9 @@ jobs:
       - name: Package
         run: npm run package
 
+      - name: Smoke test packaged app
+        run: node tools/smoke-test.mjs release/Relay-darwin-x64/Relay.app
+
       - name: Zip and checksum
         env:
           TAG: ${{ github.ref_name }}

@@ -65,6 +65,9 @@ jobs:
       - name: Package
         run: npm run package
 
+      - name: Smoke test packaged app
+        run: node tools/smoke-test.mjs release/Relay-darwin-x64/Relay.app
+
       # ditto keeps the symlinks and extended attributes inside the .app bundle, which zip does not.
       - name: Zip app bundle
         run: ditto -c -k --sequesterRsrc --keepParent release/Relay-darwin-x64/Relay.app Relay-macos-x64.zip
