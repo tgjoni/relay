@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 
 const SKIP = /(^|\/)package-lock\.json$|\.(png|icns|ico|jpg|jpeg|gif|webp|woff2?|ttf|otf)$/i;
 const RULES = [
-  { name: "em dash", re: /—/ },
+  { name: "em dash", re: /\u2014/ },
   { name: "emoji", re: /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B50}\u{2B55}\u{FE0F}]/u },
 ];
 
