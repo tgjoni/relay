@@ -38,8 +38,10 @@ async function finish(ok, msg) {
   process.exit(ok ? 0 : 1);
 }
 
+// On Apple Silicon an Intel build runs under Rosetta, and its first launch translates all of Electron, which can take
+// a minute or more on a CI runner. Wait generously for the window.
 async function shellTarget() {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 300; i++) {
     try {
       const targets = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json();
       const t = targets.find((x) => x.type === "page" && x.url.endsWith("/index.html"));
@@ -59,11 +61,13 @@ async function evaluate(wsUrl, expression) {
   return reply.result?.result?.value ?? reply.result?.exceptionDetails?.exception?.description ?? reply;
 }
 
-setTimeout(() => finish(false, "timed out after 90s"), 90_000).unref();
+const started = Date.now();
+setTimeout(() => finish(false, "timed out after 240s"), 240_000).unref();
 child.on("exit", (code) => finish(false, `app exited early with code ${code}`));
 
 const target = await shellTarget();
 if (!target) await finish(false, "the shell window never appeared");
+console.log(`shell window up after ${((Date.now() - started) / 1000).toFixed(1)}s`);
 
 // Runs in the shell page: open a pty for the first project, run a command, wait for its output.
 const result = await evaluate(target.webSocketDebuggerUrl, `(async () => { try {
