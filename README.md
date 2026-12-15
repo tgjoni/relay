@@ -1,5 +1,8 @@
 # Relay
 
+[![CI](https://github.com/tgjoni/relay/actions/workflows/ci.yml/badge.svg)](https://github.com/tgjoni/relay/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/tgjoni/relay/actions/workflows/codeql.yml/badge.svg)](https://github.com/tgjoni/relay/actions/workflows/codeql.yml)
+
 A macOS desktop app that puts a Chromium browser, a Claude Code agent and a terminal in one window. The agent can see and drive the browser tab next to it, so it can check the page it is building, fill in a form or read a dashboard you are signed in to.
 
 Electron and TypeScript, no UI framework.
@@ -19,7 +22,7 @@ npm install
 npm start
 ```
 
-For development, `npm run dev` rebuilds and restarts on every change. `npm run typecheck` runs the TypeScript compiler. `npm run package` builds `release/Relay-darwin-x64/Relay.app`.
+`.nvmrc` pins Node 24. For development, `npm run dev` rebuilds and restarts on every change. `npm run typecheck` runs the TypeScript compiler. `npm run package` builds `release/Relay-darwin-x64/Relay.app`.
 
 ## What it does
 
