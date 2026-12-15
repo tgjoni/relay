@@ -1,0 +1,66 @@
+{
+  "name": "relay",
+  "version": "0.1.0",
+  "description": "Relay: browser, editor, terminal and coding agents in one native window",
+  "main": "dist/main.js",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p .",
+    "start": "node esbuild.mjs && electron .",
+    "rebuild": "electron-rebuild -f -w node-pty",
+    "postinstall": "install-electron && (chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true)",
+    "icon": "electron tools/render-icon.js",
+    "package": "node esbuild.mjs && electron-packager . Relay --platform=darwin --arch=x64 --icon=build/icon --out=release --overwrite --app-bundle-id=dev.relay.app --protocol=http --protocol-name=\"Web site URL\" --protocol=https --protocol-name=\"Secure web site URL\" --ignore=\"^/(src|design|research|release|build/icon.iconset|tools|\\.backup-[^/]*|\\.gitignore|esbuild\\.mjs|README\\.md|CLAUDE\\.md)\" --prune=true",
+    "install-app": "npm run package && rm -rf /Applications/Relay.app && cp -R release/Relay-darwin-x64/Relay.app /Applications/Relay.app && echo installed to /Applications/Relay.app",
+    "dev": "node esbuild.mjs && concurrently -k -n build,app \"node esbuild.mjs --watch\" \"electronmon .\""
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "@electron/rebuild": "^3.7.1",
+    "@types/ws": "^8.18.2",
+    "concurrently": "^9.1.0",
+    "electron": "^45.2.1",
+    "electronmon": "^2.0.3",
+    "esbuild": "^0.24.0",
+    "mermaid": "^11.17.2",
+    "typescript": "~5.7"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.7.1",
+    "@codemirror/lang-css": "^6.3.1",
+    "@codemirror/lang-html": "^6.4.9",
+    "@codemirror/lang-javascript": "^6.2.2",
+    "@codemirror/lang-json": "^6.0.1",
+    "@codemirror/lang-markdown": "^6.3.1",
+    "@codemirror/lang-python": "^6.1.6",
+    "@codemirror/language": "^6.10.6",
+    "@codemirror/search": "^6.5.8",
+    "@codemirror/state": "^6.4.1",
+    "@codemirror/view": "^6.35.0",
+    "@ghostery/adblocker-electron": "^2.20.3",
+    "@lezer/highlight": "^1.2.1",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-webgl": "^0.18.0",
+    "@xterm/xterm": "^5.5.0",
+    "marked": "^15.0.12",
+    "node-pty": "^1.0.0",
+    "tldts": "^7.6.8",
+    "ws": "^8.23.0"
+  },
+  "allowScripts": {
+    "electron@45.2.1": true,
+    "esbuild@0.24.2": true,
+    "node-pty@1.1.0": true
+  },
+  "productName": "Relay",
+  "electronmon": {
+    "patterns": [
+      "dist/**/*",
+      "!dist/**/*.map"
+    ],
+    "logLevel": "quiet"
+  }
+}

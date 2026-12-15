@@ -1,0 +1,1691 @@
+import { StepGroup, stepLabel } from "./steps";
+import { Task, View, esc, PREVIEW_ICON, previewable, requestPreview } from "../types";
+import type { Pick } from "./browser";
+import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDiagrams, requestZoom } from "../artifacts";
+import { SubCard, Sub } from "./agents-card";
+
+export type AgentStatus = "idle" | "running" | "needs-you";
+type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup };
+// Work Claude Code reports on its own: subagents, background shells, monitors.
+type BgTask = { id: string; type: string; desc: string; status: string; started: number; ended?: number; background?: boolean; toolUseId?: string };
+type Pasted = { path: string; url: string };
+type Usage = { ctx: number; window: number; windowKnown: boolean; out: number; cost: number; turns: number; model?: string; limit?: { type?: string; status?: string; resetsAt?: number }; msgOut: Map<string, number> };
+// Two agents can sit in this pane: Claude Code and the Cursor CLI. A model id of the form "cursor:<id>" picks Cursor.
+// A conversation belongs to one agent for its whole life; picking the other one starts a new conversation.
+export type Provider = "claude" | "cursor";
+export const PROVIDER_LABEL: Record<Provider, string> = { claude: "Claude Code", cursor: "Cursor" };
+const MODELS: { id: string; label: string; provider: Provider }[] = [
+  { id: "", label: "Default", provider: "claude" },
+  { id: "opus", label: "Opus", provider: "claude" },
+  { id: "sonnet", label: "Sonnet", provider: "claude" },
+  { id: "haiku", label: "Haiku", provider: "claude" },
+  { id: "claude-fable-5-1", label: "Fable 5.1", provider: "claude" },
+  { id: "cursor:auto", label: "Auto", provider: "cursor" },
+  { id: "cursor:composer-2.5", label: "Composer 2.5", provider: "cursor" },
+  { id: "cursor:gpt-5.3-codex", label: "Codex 5.3", provider: "cursor" },
+  { id: "cursor:gpt-5.2", label: "GPT-5.2", provider: "cursor" },
+  { id: "cursor:claude-opus-5-5-medium", label: "Opus 5.5 1M", provider: "cursor" },
+  { id: "cursor:claude-sonnet-5-thinking-high", label: "Sonnet 5 Thinking", provider: "cursor" },
+  { id: "cursor:grok-4.7-high", label: "Grok 4.7", provider: "cursor" },
+];
+export const providerOf = (id: string): Provider => (id.startsWith("cursor:") ? "cursor" : "claude");
+export const bareModel = (id: string) => id.replace(/^cursor:/, "");
+const defaultModel = (p: Provider) => (p === "cursor" ? "cursor:auto" : "");
+// Every model the Cursor account offers, fetched once from the CLI; the short list above is what the menus show first.
+let cursorAll: { id: string; label: string }[] = [];
+let cursorAllLoad: Promise<void> | null = null;
+const loadCursorModels = () =>
+  (cursorAllLoad ||= relay.agent.cursorModels().then((l: { id: string; label: string }[]) => {
+    cursorAll = Array.isArray(l) ? l : [];
+    if (!cursorAll.length) cursorAllLoad = null;
+  }, () => void (cursorAllLoad = null)));
+const VALID_PICK = /^(cursor:)?[A-Za-z0-9._\[\]=,-]{1,80}$/;
+const modelLabel = (id: string) =>
+  MODELS.find((m) => m.id === id)?.label || (providerOf(id) === "cursor" && cursorAll.find((m) => m.id === bareModel(id))?.label) || bareModel(id);
+// The chip under the composer names the agent too when it is not Claude Code.
+const modelChip = (id: string) => (providerOf(id) === "cursor" ? `Cursor · ${modelLabel(id)}` : modelLabel(id));
+let currentModel = localStorage.getItem("relay.model") || "";
+// The model a conversation will use next: its own choice, else the last one picked anywhere, but never one from the other agent.
+function resolveModel(s: Session): string {
+  const m = s.model ?? currentModel;
+  return s.provider && providerOf(m) !== s.provider ? defaultModel(s.provider) : m;
+}
+const fmt = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
+const usageOf = (s: Session): Usage => (s.usage ||= { ctx: 0, window: 200000, windowKnown: false, out: 0, cost: 0, turns: 0, msgOut: new Map() });
+type SlashCommand = { name: string; description: string; argumentHint: string; aliases?: string[] };
+// Slash commands come from the installed Claude Code, asked once per project and refreshed in the background.
+const commandLists = new Map<string, { at: number; list: Promise<SlashCommand[]> }>();
+function commandsFor(taskId: string): Promise<SlashCommand[]> {
+  const hit = commandLists.get(taskId);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.list;
+  const list = relay.agent.commands(taskId).then((l: SlashCommand[]) => l || [], () => []);
+  commandLists.set(taskId, { at: Date.now(), list });
+  return list;
+}
+// The best matches first: name or alias prefix, then anywhere in the name, then in the description.
+function rankCommands(list: SlashCommand[], q: string): SlashCommand[] {
+  q = q.toLowerCase();
+  if (!q) return list;
+  const score = (c: SlashCommand) => {
+    const names = [c.name, ...(c.aliases || [])].map((n) => n.toLowerCase());
+    if (names.some((n) => n === q)) return 0;
+    if (names.some((n) => n.startsWith(q))) return 1;
+    if (names.some((n) => n.split(/[:-]/).some((part) => part.startsWith(q)))) return 2;
+    if (names.some((n) => n.includes(q))) return 3;
+    if (c.description.toLowerCase().includes(q)) return 4;
+    return -1;
+  };
+  return list.map((c) => ({ c, k: score(c) })).filter((x) => x.k >= 0).sort((a, b) => a.k - b.k).map((x) => x.c);
+}
+type Queued = { text: string; slot?: string; context?: string; selLabel?: string; images?: Pasted[]; el: HTMLElement };
+const sessions = new Map<string, Session>();
+const listeners = new Set<() => void>();
+// Returns a function that removes the listener.
+export const onAgentChange = (cb: () => void) => {
+  listeners.add(cb);
+  return () => void listeners.delete(cb);
+};
+const emit = () => listeners.forEach((f) => f());
+// Sessions are keyed by conversation: the project id for its first Claude tab, a tab-specific id for the rest.
+const ofTask = (taskId: string) => [...sessions.values()].filter((s) => s.task.id === taskId);
+export const convStatus = (conv: string): AgentStatus => sessions.get(conv)?.status || "idle";
+// A project shows the most urgent state among its conversations.
+export const agentStatus = (taskId: string): AgentStatus => {
+  const all = ofTask(taskId);
+  return all.some((s) => s.status === "running") ? "running" : all.some((s) => s.status === "needs-you") ? "needs-you" : "idle";
+};
+// ---- usage for the top bar: the plan's limit windows (account wide) and the project's latest session ----
+// Claude Code reports the windows in every rate_limit_event. They are kept across launches, since they say
+// something true about the account until their reset time even when no conversation is running.
+export type PlanWindow = { pct: number; resetsAt?: number; status?: string };
+export type PlanUsage = { windows: Record<string, PlanWindow>; at: number; overage?: boolean };
+let plan: PlanUsage | null = (() => {
+  try { return JSON.parse(localStorage.getItem("relay.planUsage") || "null"); } catch { return null; }
+})();
+export const planUsage = () => plan;
+function notePlan(info: any) {
+  const windows: Record<string, PlanWindow> = { ...(plan?.windows || {}) };
+  const uw = info.unifiedWindows;
+  if (uw && typeof uw === "object") {
+    for (const [k, w] of Object.entries<any>(uw)) {
+      if (w && typeof w.utilization === "number") windows[k] = { pct: w.utilization * 100, resetsAt: w.resetsAt, status: w.status };
+    }
+  } else if (info.rateLimitType) {
+    // Older Claude Code builds only say which window applies and whether it is allowed.
+    const prev = windows[info.rateLimitType];
+    windows[info.rateLimitType] = { pct: prev?.pct ?? (info.status === "rejected" ? 100 : 0), resetsAt: info.resetsAt, status: info.status };
+  }
+  plan = { windows, at: Date.now(), overage: !!info.isUsingOverage };
+  localStorage.setItem("relay.planUsage", JSON.stringify(plan));
+}
+export type SessionUsage = { conv: string; title?: string; model?: string; ctx: number; window: number; windowKnown: boolean; out: number; turns: number; cost: number; status: AgentStatus };
+// The project's most recently active conversation, plus what all of its conversations cost since Relay opened.
+export function projectUsage(taskId: string): { latest: SessionUsage | null; cost: number; sessions: number } {
+  const all = ofTask(taskId).filter((s) => s.usage && (s.usage.ctx || s.usage.turns));
+  const latest = all.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))[0];
+  const u = latest?.usage;
+  return {
+    latest: latest && u ? { conv: latest.conv, title: latest.title, model: modelLabel(u.model || latest.model || currentModel), ctx: u.ctx, window: u.window, windowKnown: u.windowKnown, out: u.out, turns: u.turns, cost: u.cost, status: latest.status } : null,
+    cost: all.reduce((a, s) => a + (s.usage?.cost || 0), 0),
+    sessions: all.length,
+  };
+}
+export const totalCost = () => [...sessions.values()].reduce((a, s) => a + (s.usage?.cost || 0), 0);
+export function markSeen(conv: string) {
+  const s = sessions.get(conv);
+  if (s && s.status === "needs-you") {
+    s.status = "idle";
+    emit();
+  }
+}
+function dropConv(conv: string) {
+  sessions.get(conv)?.transcript.remove();
+  sessions.delete(conv);
+}
+export function dropSession(taskId: string) {
+  for (const s of ofTask(taskId)) dropConv(s.conv);
+}
+function session(task: Task, conv: string): Session {
+  let s = sessions.get(conv);
+  if (!s) {
+    const transcript = document.createElement("div");
+    transcript.className = "transcript";
+    // Diagrams and inline SVG open full size on click. Image chips handle their own click.
+    transcript.addEventListener("click", (e) => {
+      const t = e.target as Element;
+      const svg = t.closest(".diagram svg");
+      if (svg) return requestZoom({ node: svg.cloneNode(true) });
+      const img = t.closest<HTMLImageElement>(".artifact-img.svg img");
+      if (img) requestZoom({ src: img.src });
+    });
+    transcript.innerHTML = `<div class="agent-empty"><b>Agent, working in ${esc(task.name)}.</b>Ask for a change, a review, or an explanation. It can read the browser tab you have open, run commands, and edit files in this project. The chip below picks Claude Code or Cursor and the model.</div>`;
+    const queueEl = document.createElement("div");
+    queueEl.className = "queue";
+    queueEl.hidden = true;
+    transcript.appendChild(queueEl);
+    s = { conv, transcript, status: "idle", pending: new Map(), inputs: new WeakMap(), shown: new Map(), dirs: new Set(), task, sent: [], queue: [], queueEl, paused: false, tasks: new Map(), live: new Map(), subs: new Map(), subByTask: new Map() };
+    sessions.set(conv, s);
+  }
+  return s;
+}
+function md(src: string): string {
+  const out: string[] = [];
+  const lines = src.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (l.startsWith("```")) {
+      const lang = l.slice(3).trim().toLowerCase();
+      const buf: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+      i++;
+      const code = buf.join("\n");
+      const isSvg = lang === "svg" || (lang === "xml" && /^\s*<svg[\s>]/.test(code));
+      out.push(lang === "mermaid" ? mermaidBlock(code) : isSvg ? svgBlock(code) : `<pre><code>${esc(code)}</code></pre>`);
+      continue;
+    }
+    const head = /^(#{1,6})\s+(.+?)\s*#*$/.exec(l);
+    if (head) {
+      const n = Math.min(head[1].length + 2, 5);
+      out.push(`<h${n}>${inline(head[2])}</h${n}>`);
+      i++;
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) {
+      out.push("<hr>");
+      i++;
+      continue;
+    }
+    if (isRow(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes("|")) {
+      const cells = (r: string) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const align = cells(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
+      const cell = (tag: string, c: string, k: number) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${inline(c)}</${tag}>`;
+      const header = cells(l).map((c, k) => cell("th", c, k)).join("");
+      i += 2;
+      const rows: string[] = [];
+      while (i < lines.length && isRow(lines[i])) rows.push(`<tr>${cells(lines[i++]).map((c, k) => cell("td", c, k)).join("")}</tr>`);
+      out.push(`<div class="md-table"><table><thead><tr>${header}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
+      continue;
+    }
+    if (l.startsWith(">")) {
+      const buf: string[] = [];
+      while (i < lines.length && lines[i].startsWith(">")) buf.push(lines[i++].replace(/^>\s?/, ""));
+      out.push(`<blockquote>${inline(buf.join(" "))}</blockquote>`);
+      continue;
+    }
+    if (/^\s*[-*] /.test(l)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*] /, ""));
+      out.push(`<ul>${items.map((x) => `<li>${inline(x)}</li>`).join("")}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\. /.test(l)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\. /.test(lines[i])) items.push(lines[i++].replace(/^\s*\d+\. /, ""));
+      out.push(`<ol>${items.map((x) => `<li>${inline(x)}</li>`).join("")}</ol>`);
+      continue;
+    }
+    if (l.trim() === "") {
+      i++;
+      continue;
+    }
+    const buf: string[] = [];
+    while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !/^\s*([-*]|\d+\.) /.test(lines[i]) && !/^#{1,6}\s/.test(lines[i]) && !lines[i].startsWith(">") && !(isRow(lines[i]) && /^\s*\|?\s*:?-{2,}:?\s*\|/.test(lines[i + 1] || ""))) buf.push(lines[i++]);
+    out.push(`<p>${inline(buf.join(" "))}</p>`);
+  }
+  return out.join("");
+}
+const isRow = (l: string) => l.includes("|") && l.trim() !== "";
+const inline = (s: string) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<i>$2</i>");
+// Your message as a bubble, with the time and what Claude could see as plain text underneath.
+// While Claude works on it, the footer becomes the live status instead of recolouring the whole card.
+function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?: boolean }) {
+  const el = document.createElement("div");
+  el.className = "msg user";
+  const body = document.createElement("div");
+  body.className = "ub";
+  body.textContent = text;
+  el.appendChild(body);
+  if (meta) {
+    const foot = document.createElement("div");
+    foot.className = "um";
+    const now = new Date();
+    foot.innerHTML = `<span class="um-dot"></span><span class="um-status"></span><span class="um-time">${now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}</span>${meta.browser ? '<span class="um-chip">browser tab</span>' : ""}`;
+    el.appendChild(foot);
+  }
+  if (images?.length) {
+    const row = document.createElement("div");
+    row.className = "msg-imgs";
+    for (const im of images) {
+      const img = document.createElement("img");
+      img.src = im.url;
+      row.appendChild(img);
+    }
+    body.appendChild(row);
+  }
+  s.transcript.insertBefore(el, s.queueEl);
+  return el;
+}
+function toolLabel(name: string, input: any, cwd: string): string {
+  // Paths inside the project show relative to it; macOS reports /tmp as /private/tmp, so accept either.
+  const rel = (v: string) => {
+    for (const root of [cwd, `/private${cwd}`]) if (v.startsWith(root + "/")) return v.slice(root.length + 1);
+    return v;
+  };
+  const p = (k: string) => (input?.[k] ? rel(String(input[k])) : "");
+  switch (name) {
+    case "Read": return `Read ${p("file_path")}`;
+    case "Edit": case "MultiEdit": return `Edit ${p("file_path")}`;
+    case "Write": return `Write ${p("file_path")}`;
+    case "Bash": return `$ ${p("command").slice(0, 140)}`;
+    case "Grep": return `Search ${p("pattern")}`;
+    case "Glob": return `Find ${p("pattern")}`;
+    case "WebFetch": return `Fetch ${p("url")}`;
+    case "TodoWrite": return "Update plan";
+    case "mcp__relay__open_preview": return `Open preview ${p("path")}`;
+    case "LookUpTool": return `Look up ${p("tool") || "a tool"}`;
+    default: {
+      if (name.startsWith("mcp__relay__browser_")) {
+        const a = name.replace("mcp__relay__browser_", "");
+        const arg = input?.text ?? input?.url ?? input?.key ?? input?.selector ?? (input?.ref != null ? `[${input.ref}]` : input?.x != null ? `${input.x},${input.y}` : "");
+        return `Browser: ${a}${arg ? " " + String(arg).slice(0, 80) : ""}`;
+      }
+      return name.replace(/^mcp__/, "");
+    }
+  }
+}
+// Line diff for the edit cards: a plain LCS, falling back to "all removed, all added" for very large inputs.
+type DiffLine = { t: " " | "+" | "-"; s: string };
+function lineDiff(a: string, b: string): DiffLine[] {
+  const A = a ? a.split("\n") : [], B = b ? b.split("\n") : [];
+  if (A.length * B.length > 250000) return [...A.map((s) => ({ t: "-" as const, s })), ...B.map((s) => ({ t: "+" as const, s }))];
+  const n = A.length, m = B.length, L: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out: DiffLine[] = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push({ t: " ", s: A[i] }); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push({ t: "-", s: A[i++] });
+    else out.push({ t: "+", s: B[j++] });
+  }
+  while (i < n) out.push({ t: "-", s: A[i++] });
+  while (j < m) out.push({ t: "+", s: B[j++] });
+  return out;
+}
+// Keeps three lines of context around each change, like git, and marks the gaps.
+function hunks(lines: DiffLine[]): (DiffLine | null)[] {
+  const keep = lines.map(() => false);
+  lines.forEach((l, k) => { if (l.t !== " ") for (let x = Math.max(0, k - 3); x <= Math.min(lines.length - 1, k + 3); x++) keep[x] = true; });
+  const out: (DiffLine | null)[] = [];
+  let gap = false;
+  lines.forEach((l, k) => { if (keep[k]) { if (gap && out.length) out.push(null); gap = false; out.push(l); } else gap = true; });
+  return out;
+}
+function diffCard(name: string, input: any, cwd: string): HTMLElement | null {
+  const file = String(input?.file_path || "");
+  if (!file) return null;
+  let lines: DiffLine[] = [];
+  let isNew = false;
+  if (name === "Edit") lines = lineDiff(String(input.old_string ?? ""), String(input.new_string ?? ""));
+  else if (name === "MultiEdit") for (const e of input.edits || []) lines.push(...lineDiff(String(e.old_string ?? ""), String(e.new_string ?? "")));
+  else if (name === "Write") {
+    isNew = true;
+    lines = String(input.content ?? "").split("\n").map((s) => ({ t: "+" as const, s }));
+  } else return null;
+  const add = lines.filter((l) => l.t === "+").length, del = lines.filter((l) => l.t === "-").length;
+  const rel = file.startsWith(cwd + "/") ? file.slice(cwd.length + 1) : file.replace(/^\/Users\/[^/]+/, "~");
+  const slash = rel.lastIndexOf("/");
+  const d = document.createElement("details");
+  d.className = "diffcard";
+  d.open = add + del <= 60;
+  const shown = (isNew ? lines : hunks(lines)).slice(0, 400);
+  const body = shown
+    .map((l) => (l ? `<div class="dl ${l.t === "+" ? "add" : l.t === "-" ? "del" : ""}"><span class="dm">${l.t}</span><span class="dt">${esc(l.s) || " "}</span></div>` : `<div class="dl gap"><span class="dm"></span><span class="dt">...</span></div>`))
+    .join("");
+  const more = (isNew ? lines.length : hunks(lines).length) > 400 ? `<div class="dl gap"><span class="dm"></span><span class="dt">${(isNew ? lines.length : hunks(lines).length) - 400} more lines</span></div>` : "";
+  d.innerHTML =
+    `<summary><span class="df-name"><span class="df-dir">${esc(slash >= 0 ? rel.slice(0, slash + 1) : "")}</span>${esc(slash >= 0 ? rel.slice(slash + 1) : rel)}</span>` +
+    `${isNew ? '<span class="df-tag">new</span>' : ""}<span class="df-add">+${add}</span><span class="df-del">-${del}</span><button type="button" class="df-open" title="Open ${esc(rel)} beside the chat">Open</button></summary>` +
+    `<div class="df-body">${body}${more}</div>`;
+  d.querySelector<HTMLButtonElement>(".df-open")!.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openBeside(file.startsWith("/") ? file : `${cwd}/${file}`, d);
+  };
+  return d;
+}
+// File paths Claude writes in backticks become links when the file exists. A click opens it in the pane beside the chat.
+const FILEISH = /^(~|\/|\.{1,2}\/)?[\w@.\-]+(\/[\w@.\- ]+)*\.[A-Za-z0-9]{1,12}(:\d+(:\d+)?)?$/;
+const resolved = new Map<string, Promise<any>>();
+function openBeside(file: string, from: Element) {
+  const host = from.closest(".agent-host") as HTMLElement | null;
+  document.dispatchEvent(new CustomEvent("relay:openfile", { detail: { file, el: host } }));
+}
+function linkFiles(root: HTMLElement, cwd: string) {
+  root.querySelectorAll<HTMLElement>("code").forEach((c) => {
+    if (c.closest("pre")) return;
+    const text = (c.textContent || "").trim();
+    if (text.length > 260 || !FILEISH.test(text)) return;
+    const key = `${cwd}\n${text}`;
+    if (!resolved.has(key)) resolved.set(key, relay.fs.resolve(text, cwd).catch(() => null));
+    resolved.get(key)!.then((r: any) => {
+      if (!r || r.kind !== "file") return;
+      c.classList.add("flink");
+      c.title = `Open ${r.path.replace(/^\/Users\/[^/]+/, "~")}`;
+      c.onclick = () => openBeside(r.path, c);
+    });
+  });
+}
+
+// ---- subagents: each Agent call becomes a row in a card instead of a plain tool line ----
+const AGENT_TOOLS = new Set(["Agent", "Task"]);
+// What Claude Code hands back to the parent wraps the subagent's report in its own framing:
+// tagged notes, a preamble ending "The report follows:", every line indented, and the agent id at the end.
+function handBack(raw: string): string {
+  let t = raw.replace(/<([a-z][\w-]*)>[\s\S]*?<\/\1>/g, "").replace(/\nagentId:[\s\S]*$/, "");
+  const cut = t.indexOf("The report follows:");
+  if (cut >= 0) t = t.slice(cut + "The report follows:".length).replace(/^\n/, "").split("\n").map((l) => l.replace(/^ {2}/, "")).join("\n");
+  return t.trim();
+}
+const evAt = (ev: any) => (ev.timestamp && Date.parse(ev.timestamp)) || Date.now();
+// Claude Code housekeeping that is not work the user cares about.
+const HIDDEN_TOOLS = new Set(["ToolSearch"]);
+// Which step group a tool row belongs to, so its result lands in the right one.
+const groupOf = new WeakMap<HTMLElement, StepGroup>();
+function endGroup(s: Session, at?: number) {
+  s.group?.close(at);
+  s.group = undefined;
+}
+const resultText = (content: any) => (Array.isArray(content) ? content.map((c: any) => c.text || "").join("\n") : String(content ?? "")).trim();
+function spawnSub(s: Session, block: any, parent: Sub | undefined, at: number | undefined, add: (el: HTMLElement) => void) {
+  if (s.subs.has(block.id)) return;
+  let card = parent?.card || s.card;
+  if (!card) {
+    card = s.card = new SubCard();
+    add(card.el);
+  }
+  const input = block.input || {};
+  const sub: Sub = {
+    id: block.id, parent: parent?.id, desc: String(input.description || input.subagent_type || "Agent"), kind: String(input.subagent_type || ""),
+    prompt: String(input.prompt || ""), background: !!input.run_in_background, status: "running", started: at || Date.now(), steps: [], tools: 0, tokens: 0, ctx: 0, card,
+  };
+  s.subs.set(block.id, sub);
+  card.add(sub);
+}
+function finishSub(sub: Sub, block: any, meta: any, at?: number) {
+  // A background agent answers at once that it started; only its task notification says it is done.
+  const launched = meta?.status === "async_launched" || (sub.background && !meta?.totalDurationMs && !block.is_error);
+  if (meta?.totalToolUseCount != null) sub.tools = Math.max(sub.tools, Number(meta.totalToolUseCount));
+  if (meta?.totalTokens) sub.tokens = Number(meta.totalTokens);
+  if (launched) return sub.card.update();
+  if (sub.status === "running") {
+    sub.status = block.is_error || meta?.status === "failed" ? "failed" : "completed";
+    sub.ended = meta?.totalDurationMs ? sub.started + Number(meta.totalDurationMs) : at || Date.now();
+  }
+  if (!sub.summary) sub.summary = handBack(resultText(block.content));
+  sub.card.update();
+}
+// Events from inside a subagent, and Claude Code's task reports about it. Returns true when the event belonged to a subagent.
+function subEvent(s: Session, ev: any): boolean {
+  if (ev.type === "system" && ev.task_type === "local_agent" && ev.subtype === "task_started" && ev.tool_use_id) s.subByTask.set(ev.task_id, ev.tool_use_id);
+  if (ev.type === "system" && ev.task_id && s.subByTask.has(ev.task_id)) {
+    const sub = s.subs.get(s.subByTask.get(ev.task_id)!);
+    if (sub) {
+      if (ev.subtype === "task_started") {
+        sub.taskId = ev.task_id;
+        sub.background = !!ev.is_backgrounded;
+        if (ev.prompt && !sub.prompt) sub.prompt = String(ev.prompt);
+      } else if (ev.subtype === "task_progress" && ev.description) sub.now = String(ev.description).replace(/^Running /, "");
+      else if (ev.subtype === "task_updated" && ev.patch?.status && ev.patch.status !== "running") {
+        sub.status = ev.patch.status === "completed" ? "completed" : ev.patch.status === "failed" ? "failed" : "stopped";
+        sub.ended = Number(ev.patch.end_time) || Date.now();
+      } else if (ev.subtype === "task_notification") {
+        if (ev.summary) sub.summary = String(ev.summary);
+        if (sub.status === "running" && ev.status) {
+          sub.status = ev.status === "completed" ? "completed" : ev.status === "failed" ? "failed" : "stopped";
+          sub.ended = Date.now();
+        }
+      }
+      sub.card.update();
+    }
+    return false; // the Activity menu keeps tracking tasks too
+  }
+  const sub = ev.parent_tool_use_id ? s.subs.get(ev.parent_tool_use_id) : undefined;
+  if (!sub) return false;
+  const at = evAt(ev);
+  if (ev.type === "assistant") {
+    const mu = ev.message?.usage;
+    if (mu) sub.ctx = (mu.input_tokens || 0) + (mu.cache_read_input_tokens || 0) + (mu.cache_creation_input_tokens || 0);
+    for (const block of ev.message?.content || []) {
+      if (block.type !== "tool_use") continue;
+      if (AGENT_TOOLS.has(block.name)) spawnSub(s, block, sub, at, () => {});
+      const label = AGENT_TOOLS.has(block.name) ? `Spawned ${block.input?.description || "an agent"}` : toolLabel(block.name, block.input, s.task.cwd);
+      sub.steps.push({ label, at });
+      sub.tools = Math.max(sub.tools, sub.steps.length);
+      sub.now = label;
+    }
+  } else if (ev.type === "user") {
+    for (const block of ev.message?.content || []) {
+      const inner = block.type === "tool_result" ? s.subs.get(block.tool_use_id) : undefined;
+      if (inner) finishSub(inner, block, ev.tool_use_result, at);
+    }
+  }
+  sub.card.update();
+  return true;
+}
+SubCard.md = (t) => md(t);
+// Live text while Claude is still writing. Claude Code sends text_delta events with --include-partial-messages;
+// the finished assistant message then replaces this element.
+function streamText(s: Session, ev: any) {
+  if (ev.parent_tool_use_id) return;
+  const e = ev.event;
+  const tr = s.transcript;
+  if (e?.type === "content_block_start" && e.content_block?.type === "text") {
+    s.stream?.el.remove();
+    tr.querySelector(".agent-empty")?.remove();
+    const el = document.createElement("div");
+    el.className = "msg assistant";
+    tr.insertBefore(el, s.thinking || s.queueEl);
+    s.stream = { el, text: "" };
+  } else if (e?.type === "content_block_delta" && e.delta?.type === "text_delta" && s.stream) {
+    const st = s.stream;
+    st.text += e.delta.text || "";
+    if (st.raf) return;
+    st.raf = requestAnimationFrame(() => {
+      st.raf = undefined;
+      const atBottom = tr.scrollHeight - tr.scrollTop - tr.clientHeight < 60;
+      // Diagrams are drawn once the block is complete; an unclosed fence is closed so the rest of the text still renders.
+      let t = st.text.replace(/^```(mermaid|svg|xml)/gm, "```text");
+      if ((t.match(/^```/gm) || []).length % 2) t += "\n```";
+      st.el.innerHTML = md(t);
+      if (atBottom) tr.scrollTop = tr.scrollHeight;
+    });
+  }
+}
+function append(conv: string, ev: any) {
+  const s = sessions.get(conv);
+  if (!s) return;
+  if (ev.type === "stream_event") return streamText(s, ev);
+  const tr = s.transcript;
+  tr.querySelector(".agent-empty")?.remove();
+  const atBottom = tr.scrollHeight - tr.scrollTop - tr.clientHeight < 60;
+  const add = (el: HTMLElement) => tr.insertBefore(el, s.thinking || s.queueEl);
+  const u = usageOf(s);
+  if (ev.type === "system" && ev.subtype === "init" && ev.model) u.model = ev.model;
+  if (ev.type === "rate_limit_event" && ev.rate_limit_info) u.limit = { type: ev.rate_limit_info.rateLimitType, status: ev.rate_limit_info.status, resetsAt: ev.rate_limit_info.resetsAt };
+  // Built-in commands like /context answer with a synthetic message that reports zero usage; it says nothing about the context.
+  if (ev.type === "assistant" && ev.message?.usage && !ev.parent_tool_use_id && ev.message.model !== "<synthetic>") {
+    const mu = ev.message.usage;
+    u.ctx = (mu.input_tokens || 0) + (mu.cache_read_input_tokens || 0) + (mu.cache_creation_input_tokens || 0);
+    if (ev.message.model) u.model = ev.message.model;
+    if (ev.message.id) u.msgOut.set(ev.message.id, mu.output_tokens || 0);
+    u.out = [...u.msgOut.values()].reduce((a, b) => a + b, 0);
+    if (/\[1m\]|-1m\b/.test(String(u.model || "")) && !u.windowKnown) u.window = 1000000;
+  }
+  if (subEvent(s, ev)) {
+    if (atBottom) tr.scrollTop = tr.scrollHeight;
+    return;
+  }
+  if (ev.type === "system" && ev.task_id) {
+    const t = s.tasks.get(ev.task_id);
+    if (ev.subtype === "task_started")
+      s.tasks.set(ev.task_id, { id: ev.task_id, type: String(ev.task_type || ""), desc: String(ev.description || ev.subagent_type || "Task"), status: "running", started: Date.now(), background: !!ev.is_backgrounded, toolUseId: ev.tool_use_id });
+    else if (t && ev.subtype === "task_updated" && ev.patch) {
+      if (ev.patch.status) t.status = String(ev.patch.status);
+      if (ev.patch.end_time) t.ended = Number(ev.patch.end_time);
+    } else if (t && ev.subtype === "task_notification" && ev.status) {
+      t.status = String(ev.status);
+      t.ended ||= Date.now();
+    }
+    emit();
+  }
+  if (ev.type === "result") {
+    u.turns += ev.num_turns || 1;
+    if (ev.total_cost_usd != null) u.cost += Number(ev.total_cost_usd);
+    const mu = ev.modelUsage ? Object.values(ev.modelUsage as any)[0] as any : null;
+    if (mu?.contextWindow) {
+      u.window = mu.contextWindow;
+      u.windowKnown = true;
+    }
+  }
+  if (ev.type === "assistant") {
+    for (const block of ev.message?.content || []) {
+      if (block.type === "text" && block.text.trim()) {
+        if (s.stream) {
+          if (s.stream.raf) cancelAnimationFrame(s.stream.raf);
+          s.stream.el.remove();
+          s.stream = undefined;
+        }
+        s.card = undefined;
+        endGroup(s, evAt(ev));
+        const el = document.createElement("div");
+        el.className = "msg assistant";
+        el.innerHTML = md(block.text);
+        add(el);
+        linkFiles(el, s.task.cwd);
+        hydrateDiagrams(el);
+        collectDirs(block.text, s.task.cwd, s.dirs);
+        const imgs = imagePaths(block.text, s.task.cwd);
+        if (imgs.length) showImages(el, imgs, s.shown, s.task.cwd, s.dirs);
+      } else if (block.type === "tool_use" && AGENT_TOOLS.has(block.name)) {
+        endGroup(s, evAt(ev));
+        spawnSub(s, block, undefined, evAt(ev), add);
+      } else if (block.type === "tool_use" && HIDDEN_TOOLS.has(block.name)) {
+        continue;
+      } else if (block.type === "tool_use") {
+        if (!s.group) {
+          s.group = new StepGroup();
+          add(s.group.el);
+        }
+        const g = s.group;
+        const d = g.add(block.id, stepLabel(block.name, block.input, s.task.cwd), block.input, evAt(ev), diffCard(block.name, block.input, s.task.cwd) as HTMLDetailsElement | null);
+        groupOf.set(d, g);
+        const written = ["Write", "Edit", "MultiEdit"].includes(block.name) ? String(block.input?.file_path || "") : "";
+        if (written && previewable(written)) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "pv";
+          b.title = `Preview ${written}`;
+          b.innerHTML = `${PREVIEW_ICON}Preview`;
+          b.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            requestPreview(written.startsWith("/") ? written : `${s.task.cwd}/${written}`);
+          };
+          d.querySelector("summary")!.prepend(b);
+        }
+        s.pending.set(block.id, d);
+        s.live.set(block.id, { label: toolLabel(block.name, block.input, s.task.cwd), started: Date.now() });
+        s.inputs.set(d, block.input);
+      }
+    }
+  } else if (ev.type === "user") {
+    for (const block of ev.message?.content || []) {
+      if (block.type !== "tool_result") continue;
+      const sub = s.subs.get(block.tool_use_id);
+      if (sub) {
+        finishSub(sub, block, ev.tool_use_result, evAt(ev));
+        continue;
+      }
+      const d = s.pending.get(block.tool_use_id);
+      if (!d) continue;
+      const content = Array.isArray(block.content) ? block.content.map((c: any) => c.text || "").join("\n") : String(block.content ?? "");
+      const g = groupOf.get(d);
+      g?.finish(block.tool_use_id, content, !!block.is_error, evAt(ev));
+      if (!block.is_error) {
+        const input = s.inputs.get(d);
+        const text = `${input?.file_path || ""} ${input?.command || ""} ${content}`;
+        collectDirs(text, s.task.cwd, s.dirs);
+        const imgs = imagePaths(text, s.task.cwd);
+        if (imgs.length) g ? g.images(imgs) : showImages(d, imgs, s.shown, s.task.cwd, s.dirs);
+      }
+      s.pending.delete(block.tool_use_id);
+      s.live.delete(block.tool_use_id);
+    }
+  } else if (ev.type === "result") {
+    endGroup(s, evAt(ev));
+    if (s.stream) {
+      if (s.stream.raf) cancelAnimationFrame(s.stream.raf);
+      if (!s.stream.text.trim()) s.stream.el.remove();
+      s.stream = undefined;
+    }
+    const el = document.createElement("div");
+    el.className = "result";
+    const cost = ev.total_cost_usd != null ? ` · $${Number(ev.total_cost_usd).toFixed(2)}` : "";
+    const dur = ev.duration_ms != null ? ` · ${(ev.duration_ms / 1000).toFixed(0)}s` : "";
+    el.innerHTML = `<span class="dot"></span><b>Your turn</b>${dur}${cost}`;
+    add(el);
+  } else if (ev.type === "error") {
+    const el = document.createElement("div");
+    el.className = "error";
+    el.textContent = ev.text;
+    add(el);
+  }
+  if (atBottom) tr.scrollTop = tr.scrollHeight;
+  if (ev.type === "result" || ev.type === "user" || (ev.type === "assistant" && ev.message?.usage)) emit();
+}
+relay.agent.onEvent(({ taskId, conv, ev }: any) => {
+  if (typeof conv === "string" && conv.startsWith("cmp-")) return cmpEvent(conv, ev);
+  if (ev?.type === "rate_limit_event" && ev.rate_limit_info) notePlan(ev.rate_limit_info);
+  append(conv || taskId, ev);
+  if (ev?.type === "rate_limit_event") emit();
+});
+relay.agent.onStatus(({ taskId, conv, status }: any) => {
+  const s = sessions.get(conv || taskId);
+  if (!s) return;
+  s.status = status;
+  s.lastAt = Date.now();
+  if (status !== "running" && s.thinking) {
+    s.thinking.remove();
+    s.thinking = undefined;
+  }
+  if (status !== "running") endGroup(s);
+  if (status !== "running") {
+    // Claude Code has exited, so nothing it was tracking is still going (processes it left behind are listed separately).
+    s.live.clear();
+    for (const x of s.subs.values()) if (x.status === "running") {
+      x.status = "stopped";
+      x.ended = Date.now();
+      x.card.update();
+    }
+    for (const t of s.tasks.values()) if (t.status === "running") {
+      t.status = "stopped";
+      t.ended = Date.now();
+    }
+    clearInterval(s.activeTimer);
+    s.activeEl?.classList.remove("active");
+    s.activeEl = undefined;
+    drain(s);
+  }
+  emit();
+});
+
+// Prompts typed while Claude is busy wait here, shown in the transcript under the one being worked on.
+function renderQueue(s: Session) {
+  s.queue.forEach((q, i) => {
+    q.el.querySelector(".q-tag")!.textContent = s.paused ? "Paused" : i === 0 ? "Next" : `Queued ${i + 1}`;
+  });
+  s.queueEl.hidden = !s.queue.length;
+}
+function enqueue(s: Session, item: Omit<Queued, "el">) {
+  const el = document.createElement("div");
+  el.className = "msg user queued";
+  const tag = document.createElement("span");
+  tag.className = "q-tag";
+  const body = document.createElement("span");
+  body.className = "q-text";
+  body.textContent = item.text;
+  const x = document.createElement("button");
+  x.type = "button";
+  x.className = "q-x";
+  x.title = "Remove from queue";
+  x.textContent = "×";
+  el.append(tag, body, x);
+  const q: Queued = { ...item, el };
+  x.onclick = () => {
+    s.queue = s.queue.filter((o) => o !== q);
+    el.remove();
+    renderQueue(s);
+  };
+  s.queue.push(q);
+  s.queueEl.appendChild(el);
+  renderQueue(s);
+  s.transcript.scrollTop = s.transcript.scrollHeight;
+}
+function drain(s: Session) {
+  if (s.paused || !s.queue.length) return renderQueue(s);
+  const q = s.queue.shift()!;
+  q.el.remove();
+  renderQueue(s);
+  dispatch(s, q);
+}
+// Puts the prompt in the transcript, marks it as the one in progress, and hands it to the agent.
+function dispatch(s: Session, item: Omit<Queued, "el">) {
+  s.paused = false;
+  s.transcript.querySelector(".agent-empty")?.remove();
+  clearInterval(s.activeTimer);
+  s.activeEl?.classList.remove("active");
+  const el = userMsg(s, item.text, item.images, { browser: !!item.slot });
+  el.classList.add("active");
+  s.activeEl = el;
+  const started = Date.now();
+  const status = el.querySelector<HTMLElement>(".um-status");
+  const tick = () => {
+    const sec = Math.round((Date.now() - started) / 1000);
+    if (status) status.textContent = `${s.provider === "cursor" ? "Cursor" : "Claude"} is working · ${sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`}`;
+  };
+  tick();
+  s.activeTimer = setInterval(tick, 1000);
+  if (item.selLabel) {
+    const chip = document.createElement("div");
+    chip.className = "msg-sel";
+    chip.textContent = item.selLabel;
+    el.querySelector(".ub")!.prepend(chip);
+  }
+  s.shown.clear();
+  s.card = undefined;
+  endGroup(s);
+  const th = document.createElement("div");
+  th.className = "thinking";
+  th.textContent = "Thinking";
+  s.transcript.insertBefore(th, s.queueEl);
+  s.thinking = th;
+  s.transcript.scrollTop = s.transcript.scrollHeight;
+  s.status = "running";
+  s.lastAt = Date.now();
+  emit();
+  // The first message pins the model and the agent to this conversation, so a later global pick does not move it.
+  const pick = resolveModel(s);
+  s.model = pick;
+  s.provider = providerOf(pick);
+  // A conversation continued from a side by side answer carries that answer into its first message.
+  const context = s.seed ? [s.seed, item.context].filter(Boolean).join("\n\n") : item.context;
+  s.seed = undefined;
+  relay.agent.send(s.task.id, item.text, item.slot, context, s.conv, item.images?.map((i) => i.path), bareModel(pick), s.provider).then((r: any) => {
+    if (!r.ok) append(s.conv, { type: "error", text: r.error });
+  });
+}
+
+// ---------- side by side: one question to several models, read only ----------
+// Each run is a column under the question. Runs keep no session; "Continue" opens a normal conversation with that
+// model and hands it the question and its answer, so the follow up has the context.
+const COMPARE_MAX = 4;
+const COMPARE_ICON = `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="1.75" y="3" width="5.5" height="10" rx="1.5"/><rect x="8.75" y="3" width="5.5" height="10" rx="1.5"/></svg>`;
+const compareModels = (): string[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem("relay.compareModels") || "null");
+    if (Array.isArray(v)) return [...new Set(v.filter((x) => typeof x === "string" && x && VALID_PICK.test(x)))].slice(0, COMPARE_MAX);
+  } catch {}
+  return ["opus", "cursor:gpt-5.3-codex"];
+};
+const setCompareModels = (ids: string[]) => localStorage.setItem("relay.compareModels", JSON.stringify(ids.slice(0, COMPARE_MAX)));
+type CmpCol = { key: string; model: string; el: HTMLElement; tab?: HTMLElement; segs: string[]; live: string; steps: string[]; started: number; ended?: number; status: "running" | "done" | "error" | "stopped"; meta: string; question: string; block: CmpBlock };
+type CmpBlock = { el: HTMLElement; cols: CmpCol[]; task: Task; timer: any; question: string; onContinue: (c: CmpCol) => void };
+// Columns put the answers next to each other; tabs show one at the full width of the pane. The pick is remembered.
+type CmpView = "cols" | "tabs";
+const CMP_COL_MIN = 340;
+function setCmpView(b: CmpBlock, v: CmpView, remember = false) {
+  b.el.classList.toggle("cmp-tabbed", v === "tabs");
+  b.el.querySelectorAll<HTMLButtonElement>(".cmp-view button").forEach((x) => x.classList.toggle("on", x.dataset.v === v));
+  if (remember) localStorage.setItem("relay.compareView", v);
+}
+function selectCmpTab(b: CmpBlock, i: number) {
+  b.cols.forEach((c, j) => {
+    c.el.classList.toggle("sel", i === j);
+    c.tab?.classList.toggle("on", i === j);
+  });
+}
+// Ready made openers for talking about the answers once they are in.
+const CMP_PROMPTS = [
+  "Which answer is best, and why?",
+  "Where do they agree and where do they disagree?",
+  "What did each one miss or get wrong?",
+  "Merge them into one answer, keeping the best of each.",
+];
+// What rides along with the next message when the user talks about a side by side run in this conversation.
+function cmpDigest(b: CmpBlock): string {
+  const answers = b.cols
+    .filter((c) => cmpText(c).trim())
+    .map((c) => `<answer model="${modelChip(c.model)}"${c.status === "done" ? "" : ` status="${c.status}"`}>\n${cmpText(c)}\n</answer>`)
+    .join("\n\n");
+  return (
+    `<side_by_side_answers>\nThe user asked ${b.cols.length} models the same question, each on its own and read only. The question was:\n${b.question}\n\n${answers}\n\n` +
+    `The user has read these answers and now wants to talk about them with you. Refer to each answer by its model name. ` +
+    `Judge them on substance, check claims against the project when it matters, and say plainly where one is wrong or weaker.\n</side_by_side_answers>`
+  );
+}
+const cmpCols = new Map<string, CmpCol>();
+const cmpText = (c: CmpCol) => [...c.segs, c.live].filter((x) => x.trim()).join("\n\n");
+function renderCmpCol(c: CmpCol) {
+  const body = c.el.querySelector<HTMLElement>(".cmp-body")!;
+  const text = cmpText(c);
+  let t = text.replace(/^```(mermaid|svg|xml)/gm, "```text");
+  if ((t.match(/^```/gm) || []).length % 2) t += "\n```";
+  const waiting = c.status === "running" ? (c.steps.length ? c.steps[c.steps.length - 1] : "Thinking") : c.status === "stopped" ? "Stopped" : "No answer";
+  body.innerHTML = t ? md(t) : `<div class="cmp-wait">${esc(waiting)}</div>`;
+  const steps = c.el.querySelector<HTMLDetailsElement>(".cmp-steps")!;
+  steps.hidden = !c.steps.length;
+  steps.querySelector("summary")!.textContent = `${c.steps.length} ${c.steps.length === 1 ? "step" : "steps"}`;
+  steps.querySelector(".cmp-step-list")!.innerHTML = c.steps.map((x) => `<div>${esc(x)}</div>`).join("");
+  c.el.classList.toggle("running", c.status === "running");
+  c.el.classList.toggle("failed", c.status === "error");
+  c.tab?.classList.toggle("running", c.status === "running");
+  c.tab?.classList.toggle("failed", c.status === "error");
+  const go = c.el.querySelector<HTMLButtonElement>(".cmp-go")!;
+  go.disabled = c.status === "running" || !text.trim();
+  cmpTick(c);
+}
+function cmpTick(c: CmpCol) {
+  const sec = Math.round(((c.ended || Date.now()) - c.started) / 1000);
+  const time = sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  const state = c.status === "running" ? `Working · ${time}` : c.status === "error" ? "Failed" : c.status === "stopped" ? `Stopped · ${time}` : `${time}${c.meta}`;
+  c.el.querySelector(".cmp-state")!.textContent = state;
+}
+function cmpBlockDone(b: CmpBlock) {
+  if (b.cols.some((c) => c.status === "running")) return;
+  clearInterval(b.timer);
+  b.el.querySelector<HTMLElement>(".cmp-stop")!.hidden = true;
+  b.el.querySelector<HTMLElement>(".cmp-discuss")!.hidden = !b.cols.some((c) => cmpText(c).trim());
+}
+function cmpEvent(key: string, ev: any) {
+  const c = cmpCols.get(key);
+  if (!c) return;
+  if (ev.type === "stream_event") {
+    if (ev.parent_tool_use_id) return;
+    const e = ev.event;
+    if (e?.type === "content_block_start" && e.content_block?.type === "text") c.live = "";
+    else if (e?.type === "content_block_delta" && e.delta?.type === "text_delta") c.live += e.delta.text || "";
+    else return;
+  } else if (ev.type === "assistant" && !ev.parent_tool_use_id) {
+    for (const b of ev.message?.content || []) {
+      if (b.type === "text" && b.text?.trim()) {
+        c.segs.push(b.text);
+        c.live = "";
+      } else if (b.type === "tool_use") c.steps.push(toolLabel(b.name, b.input, c.block.task.cwd));
+    }
+  } else if (ev.type === "result") {
+    c.ended = Date.now();
+    if (c.live.trim()) c.segs.push(c.live);
+    c.live = "";
+    if (ev.subtype === "stopped") c.status = "stopped";
+    else if (ev.is_error) c.status = "error";
+    else c.status = "done";
+    c.meta = ev.total_cost_usd != null ? ` · $${Number(ev.total_cost_usd).toFixed(2)}` : "";
+  } else if (ev.type === "error") {
+    if (c.status === "stopped") return;
+    c.ended ||= Date.now();
+    if (c.status === "running") c.status = "error";
+    c.segs.push(`> ${String(ev.text || "Failed").split("\n").join("\n> ")}`);
+  } else return;
+  renderCmpCol(c);
+  if (c.status !== "running") cmpBlockDone(c.block);
+}
+function stopCmp(b: CmpBlock) {
+  for (const c of b.cols) if (c.status === "running") relay.agent.cancel(b.task.id, c.key);
+}
+
+type Proc = { pid: number; ppid: number; cpu: number; rss: number; etime: string; command: string; depth: number; root?: boolean; orphan?: boolean };
+const TASK_KINDS: Record<string, string> = { local_agent: "Subagent", local_bash: "Background shell", remote_agent: "Cloud agent", monitor: "Monitor", local_workflow: "Workflow" };
+const dur = (ms: number) => {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+};
+const since = (t: number) => dur(Date.now() - t);
+// ps reports elapsed time as [[dd-]hh:]mm:ss.
+const etimeMs = (e: string) => {
+  const [d, rest] = e.includes("-") ? e.split("-") : ["0", e];
+  return rest.split(":").map(Number).reduce((a, n) => a * 60 + n, 0) * 1000 + Number(d) * 86400000;
+};
+// A readable name for a process: Claude Code's Bash tool wraps each command in a login shell, so show the command it runs.
+function procName(p: Proc, cwd: string, provider?: Provider): string {
+  if (p.root) return provider === "cursor" ? "Cursor" : "Claude Code";
+  if (/mcp-server\.js/.test(p.command) && /ELECTRON|Relay|relay/.test(p.command)) return "Relay browser tools (MCP server)";
+  const evald = /\beval '((?:[^']|'\\'')*)'/.exec(p.command);
+  let cmd = evald ? evald[1].replace(/'\\''/g, "'") : p.command;
+  const home = cwd.match(/^\/Users\/[^/]+/)?.[0];
+  cmd = cmd.split(cwd + "/").join("").split(cwd).join(".");
+  if (home) cmd = cmd.split(home).join("~");
+  return cmd.replace(/^(\S*\/)([^/\s]+)/, "$2");
+}
+
+export class AgentTab implements View {
+  readonly kind = "agent" as const;
+  readonly el = document.createElement("div");
+  private body: HTMLElement;
+  private input: HTMLTextAreaElement;
+  private sendBtn: HTMLButtonElement;
+  private stopBtn: HTMLButtonElement;
+  private spin: HTMLElement;
+  private attach: HTMLInputElement;
+  private selection: Pick | null = null;
+  private pasted: Pasted[] = [];
+  private pastedEl: HTMLElement;
+  // Index into the sent prompts while stepping back with the up arrow, and what was being typed before that.
+  private recall = -1;
+  private draft = "";
+  private slashEl!: HTMLElement;
+  private slashItems: SlashCommand[] = [];
+  private slashIdx = 0;
+  private slashQuery: string | null = null;
+  private procsEl!: HTMLElement;
+  private procs: Proc[] = [];
+  private procTimer: any;
+  private offAgentChange: () => void;
+  private cmpOn = false;
+  private cmpKeys = new Set<string>();
+  private cmpPickEl!: HTMLElement;
+  private closePickOnClick = (e: MouseEvent) => {
+    if (!this.cmpPickEl.contains(e.target as Node) && !(e.target as Element).closest?.(".ccmp")) this.togglePick(false);
+  };
+  private closeProcsOnClick = (e: MouseEvent) => {
+    if (!this.procsEl.contains(e.target as Node) && !(e.target as Element).closest?.(".cact")) this.toggleProcs(false);
+  };
+  browserSlot: () => string | undefined = () => undefined;
+  onTitle: () => void = () => {};
+  readonly conv: string;
+  constructor(private task: Task, conv?: string) {
+    this.conv = conv || task.id;
+    this.el.className = "agent-host";
+    this.el.innerHTML = `
+      <div class="transcripts"></div>
+      <form class="composer">
+        <div class="selection" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 4-4.5 1.5L7 13z"/></svg><span class="sel-label"></span><span class="sel-text"></span><button type="button" class="sel-x" title="Remove">×</button></div>
+        <div class="pasted" hidden></div>
+        <div class="slash" hidden role="listbox"></div>
+        <div class="procs" hidden></div>
+        <div class="cmp-pick" hidden></div>
+        <div class="cbox">
+          <button type="button" class="cplus" title="New conversation, history"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg></button>
+          <textarea rows="1" placeholder="Send follow-up"></textarea>
+          <button type="button" class="stop" title="Stop" hidden><svg class="ico" viewBox="0 0 16 16" fill="currentColor"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/></svg></button>
+          <button type="submit" class="send" title="Send (Enter)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3.5M3.8 7.4L8 3.2l4.2 4.2"/></svg></button>
+        </div>
+        <div class="cfoot">
+          <button type="button" class="chip cbranch" title="Switch git branch" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="6" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.6c0 2.4-3 2.2-7 3.6"/></svg><span class="cbranch-name"></span><svg class="ico chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6l4 4 4-4"/></svg></button>
+          <label class="chip switch" title="Let the agent read and use the open browser tab"><input type="checkbox" class="attach" checked><span class="track"></span><span class="sw-label">Browser</span></label>
+          <button type="button" class="chip ccmp" title="Ask several models side by side, read only">${COMPARE_ICON}<span class="ccmp-name">Compare</span><span class="ccmp-n"></span></button>
+          <span class="grow"></span>
+          <button type="button" class="chip cact" title="What the agent has running: tools, subagents, background shells and processes"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8h3l2-5 3 10 2-5h3"/></svg><span class="cact-n"></span></button>
+          <span class="cspin" hidden title="Working"></span>
+          <button type="button" class="chip cmodel" title="Choose the agent and model for this conversation"><span class="cmodel-name"></span><svg class="ico chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6l4 4 4-4"/></svg></button>
+          <button type="button" class="cctx" title="Session context and limits"><svg viewBox="0 0 20 20"><circle class="bg" cx="10" cy="10" r="7.5"/><circle class="fg" cx="10" cy="10" r="7.5" stroke-dasharray="0 100" pathLength="100"/></svg></button>
+        </div>
+      </form>`;
+    this.body = this.el.querySelector(".transcripts")!;
+    this.input = this.el.querySelector("textarea")!;
+    this.sendBtn = this.el.querySelector(".send")!;
+    this.spin = this.el.querySelector(".cspin")!;
+    this.stopBtn = this.el.querySelector(".stop")!;
+    this.attach = this.el.querySelector(".attach")!;
+    this.pastedEl = this.el.querySelector(".pasted")!;
+    this.slashEl = this.el.querySelector(".slash")!;
+    this.procsEl = this.el.querySelector(".procs")!;
+    this.el.querySelector<HTMLButtonElement>(".cact")!.onclick = () => this.toggleProcs(this.procsEl.hidden);
+    this.procsEl.addEventListener("click", async (e) => {
+      const b = (e.target as Element).closest<HTMLButtonElement>(".pr-stop");
+      if (!b) return;
+      b.disabled = true;
+      b.textContent = "Stopping";
+      await relay.agent.killProc(this.conv, Number(b.dataset.pid), this.task.id);
+      setTimeout(() => this.refreshProcs(), 400);
+    });
+    // Processes left running after Claude finished only show up by asking, so check now and then while the tab is on screen.
+    this.procTimer = setInterval(() => {
+      if (this.el.offsetParent && this.procsEl.hidden) this.refreshProcs();
+    }, 4000);
+    // Keep focus in the box while picking with the mouse.
+    this.slashEl.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const row = (e.target as Element).closest<HTMLElement>(".sl-item");
+      if (row) this.pickSlash(Number(row.dataset.i), false);
+    });
+    this.input.addEventListener("blur", () => this.closeSlash());
+    commandsFor(task.id);
+    this.input.addEventListener("paste", (e) => {
+      const files = [...(e.clipboardData?.items || [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean) as File[];
+      if (!files.length) return;
+      e.preventDefault();
+      for (const f of files) this.addImage(f);
+    });
+    this.el.querySelector("form")!.onsubmit = (e) => {
+      e.preventDefault();
+      this.send();
+    };
+    this.input.addEventListener("keydown", (e) => {
+      if (!this.slashEl.hidden && !e.isComposing) {
+        const n = this.slashItems.length;
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          if (n) this.slashIdx = (this.slashIdx + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+          this.renderSlash();
+          return;
+        }
+        if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && n) {
+          e.preventDefault();
+          this.pickSlash(this.slashIdx, e.key === "Enter");
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeSlash();
+          return;
+        }
+      }
+      if (e.key === "Escape" && !this.procsEl.hidden) {
+        e.preventDefault();
+        this.toggleProcs(false);
+        return;
+      }
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.isComposing && this.step(e.key === "ArrowUp" ? 1 : -1)) e.preventDefault();
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        this.send();
+      }
+    });
+    this.stopBtn.onclick = () => {
+      // Stopping leaves anything queued in place but paused, so nothing runs that you did not mean to.
+      const s = session(task, this.conv);
+      if (s.queue.length) s.paused = true;
+      renderQueue(s);
+      relay.agent.cancel(task.id, this.conv);
+    };
+    this.el.querySelector<HTMLButtonElement>(".sel-x")!.onclick = () => this.setSelection(null);
+    // The plus button holds the less frequent actions: a fresh conversation in its own tab, and earlier conversations from this project.
+    this.el.querySelector<HTMLButtonElement>(".cplus")!.onclick = (e) =>
+      document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: e.currentTarget, items: [
+        { label: "New conversation", run: () => document.dispatchEvent(new CustomEvent("relay:newagent", { detail: { el: this.el } })) },
+        { label: "History", run: () => document.dispatchEvent(new CustomEvent("relay:resume", { detail: { el: this.el } })) },
+      ] } }));
+    this.input.addEventListener("input", () => {
+      this.grow();
+      this.updateSlash();
+    });
+    this.el.querySelector<HTMLButtonElement>(".cbranch")!.onclick = (e) => document.dispatchEvent(new CustomEvent("relay:branchmenu", { detail: { anchor: e.currentTarget } }));
+    this.el.querySelector<HTMLButtonElement>(".cmodel")!.onclick = () => this.modelMenu();
+    this.cmpPickEl = this.el.querySelector<HTMLElement>(".cmp-pick")!;
+    // First click turns side by side on and shows which models will answer; later clicks open the picker.
+    this.el.querySelector<HTMLButtonElement>(".ccmp")!.onclick = () => {
+      if (!this.cmpOn) this.setCompare(true);
+      this.togglePick(this.cmpPickEl.hidden);
+    };
+    this.cmpPickEl.addEventListener("change", (e) => {
+      const t = e.target as HTMLInputElement;
+      if (t.type !== "checkbox") return;
+      const ids = compareModels().filter((x) => x !== t.value);
+      if (t.checked && ids.length < COMPARE_MAX) ids.push(t.value);
+      setCompareModels(ids);
+      this.renderPickList();
+      this.sync();
+    });
+    this.cmpPickEl.addEventListener("input", (e) => {
+      if ((e.target as HTMLElement).classList.contains("cmp-q")) this.renderPickList();
+    });
+    this.cmpPickEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") (e.preventDefault(), e.stopPropagation(), this.togglePick(false), this.input.focus());
+    });
+    this.cmpPickEl.addEventListener("click", (e) => {
+      const x = (e.target as Element).closest<HTMLButtonElement>("button[data-drop]");
+      if (x) {
+        setCompareModels(compareModels().filter((id) => id !== x.dataset.drop));
+        this.renderPickList();
+        this.sync();
+        return;
+      }
+      const b = (e.target as Element).closest<HTMLButtonElement>("button[data-act]");
+      if (!b) return;
+      if (b.dataset.act === "off") this.setCompare(false);
+      this.togglePick(false);
+      this.input.focus();
+    });
+    this.el.querySelector<HTMLButtonElement>(".cctx")!.onclick = (e) => {
+      const u = usageOf(session(this.task, this.conv));
+      const pct = Math.min(100, (u.ctx / u.window) * 100);
+      const items: any[] = [
+        { label: "Context window", head: true },
+        { label: u.ctx ? `${fmt(u.ctx)} of ${fmt(u.window)}${u.windowKnown ? "" : " (assumed)"}` : "Nothing sent yet", value: u.ctx ? `${pct.toFixed(0)}%` : "", meter: pct },
+        { label: "Free before compaction", value: u.ctx ? fmt(Math.max(0, u.window - u.ctx)) : fmt(u.window) },
+        { label: "This session", head: true },
+        { label: "Model", value: u.model || modelLabel(session(this.task, this.conv).model ?? currentModel) },
+        { label: "Output tokens", value: fmt(u.out) },
+        { label: "Turns", value: String(u.turns) },
+        { label: "Cost since Relay opened", value: `$${u.cost.toFixed(2)}` },
+      ];
+      if (u.limit) {
+        items.push({ label: "Plan limit", head: true });
+        items.push({ label: u.limit.type ? u.limit.type.replace(/_/g, " ") : "Limit", value: u.limit.status || "ok" });
+        if (u.limit.resetsAt) items.push({ label: "Resets", value: new Date(u.limit.resetsAt * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) });
+      } else items.push({ label: "Plan limits appear here once Claude reports them", value: "" });
+      document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: e.currentTarget, items } }));
+    };
+    this.offAgentChange = onAgentChange(() => this.sync());
+    this.mount();
+  }
+  private toggleProcs(open: boolean) {
+    this.procsEl.hidden = !open;
+    this.el.querySelector(".cact")!.classList.toggle("open", open);
+    clearInterval(this.procPoll);
+    document.removeEventListener("mousedown", this.closeProcsOnClick, true);
+    if (!open) return;
+    this.closeSlash();
+    document.addEventListener("mousedown", this.closeProcsOnClick, true);
+    this.renderProcs();
+    this.refreshProcs();
+    this.procPoll = setInterval(() => this.refreshProcs(), 1500);
+  }
+  private procPoll: any;
+  private async refreshProcs() {
+    this.procs = (await relay.agent.procs(this.conv, this.task.id)) || [];
+    this.sync();
+    if (!this.procsEl.hidden) this.renderProcs();
+  }
+  // What Claude is taking care of: the tool running right now, its subagents and background shells, and the real processes under it.
+  private renderProcs() {
+    const s = session(this.task, this.conv);
+    const running = s.status === "running";
+    const taskTools = new Set([...s.tasks.values()].map((t) => t.toolUseId));
+    const live = running ? [...s.live].filter(([id]) => !taskTools.has(id)) : [];
+    const tasks = [...s.tasks.values()].sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || b.started - a.started).slice(0, 12);
+    const dot = (st: string) => `<span class="pr-dot ${st === "running" ? "run" : st === "completed" ? "ok" : st === "failed" || st === "killed" ? "bad" : ""}"></span>`;
+    const parts: string[] = [];
+    if (live.length) {
+      parts.push(`<div class="pr-head">Working on</div>`);
+      for (const [, t] of live) parts.push(`<div class="pr-row">${dot("running")}<span class="pr-name">${esc(t.label)}</span><span class="pr-meta">${since(t.started)}</span></div>`);
+    }
+    if (tasks.length) {
+      parts.push(`<div class="pr-head">Tasks</div>`);
+      for (const t of tasks) {
+        const kind = TASK_KINDS[t.type] || t.type.replace(/_/g, " ") || "Task";
+        const time = t.status === "running" ? since(t.started) : t.ended ? dur(t.ended - t.started) : "";
+        parts.push(`<div class="pr-row">${dot(t.status)}<span class="pr-name">${esc(t.desc)}</span><span class="pr-meta">${esc(kind)}${t.background ? " · background" : ""} · ${esc(t.status)}${time ? ` · ${time}` : ""}</span></div>`);
+      }
+    }
+    // Claude Code's Bash tool runs each command inside a shell; when that shell has a single child running the same command, show just the child.
+    const names = new Map(this.procs.map((p) => [p.pid, procName(p, this.task.cwd, session(this.task, this.conv).provider)]));
+    const kidsOf = (pid: number) => this.procs.filter((c) => c.ppid === pid);
+    const hidden = new Set(this.procs.filter((p) => !p.root && kidsOf(p.pid).length === 1 && names.get(kidsOf(p.pid)[0].pid) === names.get(p.pid)).map((p) => p.pid));
+    const depthShift = (p: Proc) => {
+      let n = 0;
+      for (let q = this.procs.find((x) => x.pid === p.ppid); q; q = this.procs.find((x) => x.pid === q!.ppid)) if (hidden.has(q.pid)) n++;
+      return n;
+    };
+    const procs = this.procs.filter((p) => !hidden.has(p.pid));
+    parts.push(`<div class="pr-head">Processes${procs.length ? ` <span class="pr-count">${procs.length}</span>` : ""}</div>`);
+    if (!procs.length) parts.push(`<div class="pr-empty">${running ? "Starting" : "Nothing running. The agent starts when you send a message and exits when it is done."}</div>`);
+    for (const p of procs) {
+      const name = names.get(p.pid)!;
+      const meta = [`pid ${p.pid}`, `${p.cpu.toFixed(1)}% CPU`, `${(p.rss / 1024).toFixed(0)} MB`, dur(etimeMs(p.etime))].join(" · ");
+      parts.push(
+        `<div class="pr-row pr-proc" style="padding-left:${10 + Math.min(Math.max(0, p.depth - depthShift(p)), 6) * 14}px" title="${esc(p.command)}">` +
+          `${dot("running")}<span class="pr-name${p.root ? "" : " mono"}">${esc(name)}</span>` +
+          `${p.orphan ? `<span class="pr-tag">left running</span>` : ""}<span class="pr-meta">${meta}</span>` +
+          `${p.root ? "" : `<button type="button" class="pr-stop" data-pid="${p.pid}">Stop</button>`}</div>`,
+      );
+    }
+    this.procsEl.innerHTML = parts.join("");
+  }
+  private modelMenu() {
+    const s = session(this.task, this.conv);
+    const cur = resolveModel(s);
+    const group = (p: Provider) => [
+      { label: PROVIDER_LABEL[p], head: true },
+      ...MODELS.filter((m) => m.provider === p).map((m) => ({ label: m.label, checked: m.id === cur, run: () => this.pickModel(m.id) })),
+    ];
+    document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: this.el.querySelector(".cmodel"), items: [...group("claude"), ...group("cursor")] } }));
+  }
+  // A conversation that has started stays with its agent; a model from the other agent opens a new conversation using it.
+  private pickModel(id: string) {
+    const s = session(this.task, this.conv);
+    // Slash commands like /model land in the input history but do not start a conversation.
+    const started = s.provider || s.transcript.querySelector(".msg.user");
+    if (started && providerOf(id) !== (s.provider || providerOf(resolveModel(s)))) {
+      currentModel = id;
+      localStorage.setItem("relay.model", id);
+      document.dispatchEvent(new CustomEvent("relay:newagent", { detail: { el: this.el } }));
+      return;
+    }
+    this.setModel(id);
+  }
+  private setCompare(on: boolean) {
+    this.cmpOn = on;
+    this.el.classList.toggle("comparing", on);
+    this.sync();
+  }
+  private togglePick(open: boolean) {
+    this.cmpPickEl.hidden = !open;
+    this.el.querySelector(".ccmp")!.classList.toggle("open", open);
+    document.removeEventListener("mousedown", this.closePickOnClick, true);
+    if (!open) return;
+    this.closeSlash();
+    this.toggleProcs(false);
+    this.renderPick();
+    document.addEventListener("mousedown", this.closePickOnClick, true);
+  }
+  // The frame is drawn once so the search box keeps its text and focus; the list under it redraws as you type or tick.
+  private renderPick() {
+    this.cmpPickEl.innerHTML =
+      `<div class="cmp-ptitle">Ask several models <span>read only</span></div>` +
+      `<div class="cmp-chosen"></div>` +
+      `<input class="cmp-q" type="search" placeholder="Search models, for example gpt, grok, opus" spellcheck="false" autocomplete="off">` +
+      `<div class="cmp-pcols"></div>` +
+      `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage.</div>` +
+      `<div class="cmp-pacts"><button type="button" data-act="off">Turn off</button><span class="grow"></span><button type="button" class="cmp-done" data-act="done">Done</button></div>`;
+    this.renderPickList();
+    if (!cursorAll.length) loadCursorModels().then(() => !this.cmpPickEl.hidden && this.renderPickList());
+    requestAnimationFrame(() => this.cmpPickEl.querySelector<HTMLInputElement>(".cmp-q")?.focus());
+  }
+  private renderPickList() {
+    const ids = compareModels();
+    const full = ids.length >= COMPARE_MAX;
+    const q = (this.cmpPickEl.querySelector<HTMLInputElement>(".cmp-q")?.value || "").trim().toLowerCase();
+    const words = q.split(/\s+/).filter(Boolean);
+    const hit = (m: { id: string; label: string }) => words.every((w) => `${m.label} ${bareModel(m.id)}`.toLowerCase().includes(w));
+    const row = (m: { id: string; label: string }) => {
+      const on = ids.includes(m.id);
+      const off = !on && full;
+      return `<label class="cmp-opt${off ? " off" : ""}"><input type="checkbox" value="${esc(m.id)}"${on ? " checked" : ""}${off ? " disabled" : ""}><span>${esc(m.label)}</span></label>`;
+    };
+    const claude = MODELS.filter((m) => m.provider === "claude" && m.id).filter(hit);
+    // Without a search the Cursor side is the short list plus anything already picked; a search covers every model.
+    const short = MODELS.filter((m) => m.provider === "cursor");
+    const all = cursorAll.map((m) => ({ id: `cursor:${m.id}`, label: m.label }));
+    const picked = ids.filter((x) => providerOf(x) === "cursor" && !short.some((m) => m.id === x)).map((x) => ({ id: x, label: modelLabel(x) }));
+    const cursor = words.length ? [...short, ...all.filter((m) => !short.some((s) => s.id === m.id))].filter(hit) : [...short, ...picked];
+    const more = !words.length && all.length > short.length ? `<div class="cmp-more">Search to see all ${all.length} Cursor models</div>` : "";
+    const none = `<div class="cmp-none">No match</div>`;
+    this.cmpPickEl.querySelector(".cmp-pcols")!.innerHTML =
+      `<div><div class="cmp-ph">${PROVIDER_LABEL.claude}</div>${claude.map(row).join("") || none}</div>` +
+      `<div><div class="cmp-ph">${PROVIDER_LABEL.cursor}</div>${cursor.slice(0, 80).map(row).join("") || none}${more}</div>`;
+    this.cmpPickEl.querySelector(".cmp-chosen")!.innerHTML = ids.length
+      ? ids.map((x) => `<span class="cmp-tag">${esc(modelChip(x))}<button type="button" data-drop="${esc(x)}" title="Remove">\u00D7</button></span>`).join("") + `<span class="cmp-count">${ids.length} of ${COMPARE_MAX}</span>`
+      : `<span class="cmp-count">No models picked yet</span>`;
+  }
+  // Sends the message to every picked model and draws a column for each under it.
+  private runCompare(item: Omit<Queued, "el">) {
+    const ids = compareModels();
+    if (ids.length < 2) {
+      append(this.conv, { type: "error", text: "Pick at least two models to compare." });
+      this.togglePick(true);
+      return;
+    }
+    const s = session(this.task, this.conv);
+    s.transcript.querySelector(".agent-empty")?.remove();
+    userMsg(s, item.text, item.images, { browser: !!item.slot });
+    const runId = Math.random().toString(36).slice(2, 10);
+    const el = document.createElement("div");
+    el.className = "cmp-block";
+    el.style.setProperty("--n", String(ids.length));
+    el.innerHTML =
+      `<div class="cmp-head">${COMPARE_ICON}<span>Side by side · read only</span><span class="grow"></span>` +
+      `<div class="cmp-view"><button type="button" data-v="cols">Columns</button><button type="button" data-v="tabs">Tabs</button></div>` +
+      `<button type="button" class="cmp-stop">Stop</button></div><div class="cmp-tabs"></div><div class="cmp-grid"></div>` +
+      `<div class="cmp-discuss" hidden><div class="cmp-dh">Talk about these answers<span>The answers go along with your next message in this conversation</span></div><div class="cmp-dq">` +
+      CMP_PROMPTS.map((q) => `<button type="button" data-q="${esc(q)}">${esc(q)}</button>`).join("") +
+      `<button type="button" class="cmp-own">Ask your own</button></div></div>`;
+    const block: CmpBlock = { el, cols: [], task: this.task, timer: 0, question: item.text, onContinue: (c) => this.continueFrom(c) };
+    const grid = el.querySelector(".cmp-grid")!;
+    const tabs = el.querySelector(".cmp-tabs")!;
+    ids.forEach((model, i) => {
+      const key = `cmp-${runId}-${i}`;
+      const col = document.createElement("div");
+      col.className = "cmp-col running";
+      col.innerHTML = `<div class="cmp-ch"><span class="cmp-name">${esc(modelChip(model))}</span><span class="cmp-state"></span></div><details class="cmp-steps" hidden><summary></summary><div class="cmp-step-list"></div></details><div class="cmp-body"></div><div class="cmp-cf"><button type="button" class="cmp-go" disabled>Continue with this one</button></div>`;
+      const c: CmpCol = { key, model, el: col, segs: [], live: "", steps: [], started: Date.now(), status: "running", meta: "", question: item.text, block };
+      col.querySelector<HTMLButtonElement>(".cmp-go")!.onclick = () => block.onContinue(c);
+      cmpCols.set(key, c);
+      this.cmpKeys.add(key);
+      block.cols.push(c);
+      grid.appendChild(col);
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.textContent = modelChip(model);
+      tab.onclick = () => selectCmpTab(block, i);
+      c.tab = tab;
+      tabs.appendChild(tab);
+      renderCmpCol(c);
+    });
+    el.querySelector<HTMLButtonElement>(".cmp-stop")!.onclick = () => stopCmp(block);
+    el.querySelectorAll<HTMLButtonElement>(".cmp-view button").forEach((b) => (b.onclick = () => setCmpView(block, b.dataset.v as CmpView, true)));
+    el.querySelector(".cmp-dq")!.addEventListener("click", (e) => {
+      const b = (e.target as Element).closest<HTMLButtonElement>("button");
+      if (b) this.discuss(block, b.dataset.q);
+    });
+    selectCmpTab(block, 0);
+    block.timer = setInterval(() => block.cols.forEach((c) => c.status === "running" && cmpTick(c)), 1000);
+    s.transcript.insertBefore(el, s.thinking || s.queueEl);
+    // With no remembered pick, answers sit in columns when each gets a readable width, and in tabs when the pane is narrow.
+    const saved = localStorage.getItem("relay.compareView");
+    setCmpView(block, saved === "cols" || saved === "tabs" ? saved : el.clientWidth / ids.length >= CMP_COL_MIN ? "cols" : "tabs");
+    s.transcript.scrollTop = s.transcript.scrollHeight;
+    const models = ids.map((m) => ({ provider: providerOf(m), model: bareModel(m) }));
+    relay.agent.compare(this.task.id, runId, item.text, models, item.slot, item.context, item.images?.map((i) => i.path)).then((r: any) => {
+      if (r?.ok) return;
+      for (const c of block.cols) cmpEvent(c.key, { type: "error", text: r?.error || "Could not start" });
+    });
+  }
+  // Talking about a run happens right here: the answers ride along with the next message to this conversation's model,
+  // which keeps them from then on. With a ready made question it is sent at once; otherwise the box waits for the user's.
+  private discuss(b: CmpBlock, q?: string) {
+    const s = session(this.task, this.conv);
+    s.seed = cmpDigest(b);
+    this.togglePick(false);
+    this.setCompare(false);
+    for (const x of s.transcript.querySelectorAll(".cmp-block.discussing")) x.classList.remove("discussing");
+    b.el.classList.add("discussing");
+    if (q) {
+      this.input.value = q;
+      this.send();
+    } else {
+      this.sync();
+      this.input.focus();
+    }
+  }
+  // A new conversation with the column's model, already showing the question and that answer, which ride along with
+  // the first message so the model knows what it said.
+  private continueFrom(c: CmpCol) {
+    const conv = Math.random().toString(36).slice(2, 8);
+    const s = session(this.task, conv);
+    s.loaded = true;
+    s.model = c.model;
+    s.provider = providerOf(c.model);
+    s.title = c.question.replace(/\s+/g, " ").slice(0, 22);
+    const answer = cmpText(c);
+    s.transcript.querySelector(".agent-empty")?.remove();
+    const note = document.createElement("div");
+    note.className = "cmp-from";
+    note.textContent = `Continued from a side by side answer by ${modelChip(c.model)}`;
+    s.transcript.insertBefore(note, s.queueEl);
+    userMsg(s, c.question);
+    s.sent.push(c.question);
+    const a = document.createElement("div");
+    a.className = "msg assistant";
+    a.innerHTML = md(answer);
+    s.transcript.insertBefore(a, s.queueEl);
+    hydrateDiagrams(a);
+    s.seed = `<earlier_answer>\nBefore this message, the user asked: ${c.question}\nYou answered (read only, side by side with other models):\n${answer}\n</earlier_answer>`;
+    document.dispatchEvent(new CustomEvent("relay:newagent", { detail: { el: this.el, conv } }));
+  }
+
+  private setModel(id: string) {
+    session(this.task, this.conv).model = id;
+    currentModel = id;
+    localStorage.setItem("relay.model", id);
+    this.sync();
+  }
+  // The picker shows while the box holds just a slash and a partial command name.
+  private updateSlash() {
+    const m = /^\/([^\s]*)$/.exec(this.input.value);
+    // Slash commands are Claude Code's; Cursor conversations only get Relay's own (/model, /new).
+    if (!m || providerOf(resolveModel(session(this.task, this.conv))) === "cursor") return this.closeSlash();
+    const q = m[1];
+    if (q !== this.slashQuery) this.slashIdx = 0;
+    this.slashQuery = q;
+    commandsFor(this.task.id).then((list) => {
+      if (this.slashQuery !== q) return;
+      this.slashItems = rankCommands(list, q);
+      this.slashIdx = Math.min(this.slashIdx, Math.max(0, this.slashItems.length - 1));
+      this.renderSlash(list.length === 0);
+    });
+  }
+  private renderSlash(loading = false) {
+    const el = this.slashEl;
+    el.hidden = false;
+    if (!this.slashItems.length) {
+      el.innerHTML = `<div class="sl-empty">${loading ? "Claude Code did not report any commands" : "No matching command"}</div>`;
+      return;
+    }
+    el.innerHTML = this.slashItems
+      .map((c, i) => {
+        const alias = c.aliases?.filter((a) => !a.includes(":")).map((a) => `/${a}`).join(", ");
+        return `<div class="sl-item${i === this.slashIdx ? " on" : ""}" role="option" data-i="${i}">` +
+          `<span class="sl-name">/${esc(c.name)}${c.argumentHint ? ` <span class="sl-arg">${esc(c.argumentHint)}</span>` : ""}</span>` +
+          `<span class="sl-desc">${esc(c.description.split("\n")[0])}${alias ? ` <span class="sl-alias">${esc(alias)}</span>` : ""}</span></div>`;
+      })
+      .join("");
+    el.querySelector(".sl-item.on")?.scrollIntoView({ block: "nearest" });
+  }
+  private closeSlash() {
+    this.slashQuery = null;
+    this.slashItems = [];
+    if (!this.slashEl.hidden) this.slashEl.hidden = true;
+  }
+  // Enter on a command that takes no arguments runs it; otherwise the name is filled in, ready for arguments.
+  private pickSlash(i: number, run: boolean) {
+    const c = this.slashItems[i];
+    if (!c) return;
+    this.input.value = `/${c.name} `;
+    this.closeSlash();
+    this.grow();
+    this.input.focus();
+    if (run && !c.argumentHint) this.send();
+  }
+  // A few commands only make sense in Relay's own interface, so they run here instead of in Claude Code.
+  private localCommand(text: string): boolean {
+    const m = /^\/(\S+)\s*([\s\S]*)$/.exec(text);
+    if (!m) return false;
+    const [, name, arg] = m;
+    if (["clear", "reset", "new"].includes(name)) {
+      const s = session(this.task, this.conv);
+      if (s.status === "running") {
+        append(this.conv, { type: "error", text: "Stop the agent before clearing this conversation." });
+        return true;
+      }
+      relay.agent.reset(this.task.id, this.conv);
+      const sent = s.sent;
+      dropConv(this.conv);
+      const fresh = session(this.task, this.conv);
+      fresh.loaded = true;
+      fresh.sent = sent;
+      fresh.model = s.model;
+      fresh.provider = s.provider;
+      this.mount();
+      emit();
+      return true;
+    }
+    if (name === "model") {
+      const want = arg.trim();
+      if (!want) this.modelMenu();
+      else {
+        const s = session(this.task, this.conv);
+        const hit = MODELS.find((x) => x.id === want.toLowerCase() || bareModel(x.id) === want.toLowerCase() || x.label.toLowerCase() === want.toLowerCase());
+        // Any other id goes to the conversation's agent as typed: Cursor and Claude Code both accept ids Relay does not list.
+        const raw = providerOf(resolveModel(s)) === "cursor" && !want.startsWith("cursor:") ? `cursor:${want}` : want;
+        if (hit || /^(cursor:)?[A-Za-z0-9._\[\]=,-]{1,80}$/.test(want)) this.pickModel(hit ? hit.id : raw);
+        else append(this.conv, { type: "error", text: `Unknown model: ${want}` });
+      }
+      return true;
+    }
+    return false;
+  }
+  private mount() {
+    document.dispatchEvent(new CustomEvent("relay:branchrefresh"));
+    this.body.innerHTML = "";
+    this.body.appendChild(session(this.task, this.conv).transcript);
+    markSeen(this.conv);
+    this.sync();
+    this.toBottom();
+    const s = session(this.task, this.conv);
+    if (!s.loaded) {
+      s.loaded = true;
+      this.restore(s);
+    }
+  }
+  // Claude Code keeps the whole conversation on disk, so a reopened tab replays it from there.
+  private async restore(s: Session) {
+    // Main remembers which agent a saved conversation belongs to.
+    const bound: { provider: Provider; bound: boolean } | null = await relay.agent.provider(this.task.id, this.conv).catch(() => null);
+    if (bound?.bound && !s.provider) {
+      s.provider = bound.provider;
+      this.sync();
+    }
+    const events: any[] = await relay.agent.history(this.task.id, this.conv);
+    if (!events.length || s.transcript.querySelector(".msg.user")) return;
+    for (const ev of events) {
+      if (ev.type === "prompt") {
+        s.card = undefined;
+        endGroup(s);
+        userMsg(s, ev.text);
+        s.sent.push(ev.text);
+        s.title ||= ev.text.replace(/\s+/g, " ").slice(0, 22);
+      } else append(s.conv, ev);
+    }
+    // Anything the replay left open was cut off when that run ended.
+    if (s.status !== "running") for (const x of s.subs.values()) if (x.status === "running") {
+      x.status = "stopped";
+      x.ended ||= x.started;
+      x.card.update();
+    }
+    s.transcript.scrollTop = s.transcript.scrollHeight;
+    this.onTitle();
+  }
+  onShow() {
+    markSeen(this.conv);
+    this.toBottom();
+  }
+  // Hiding or re-attaching a tab resets its scroll to the top, so always return the chat to the latest message.
+  private toBottom() {
+    const tr = session(this.task, this.conv).transcript;
+    const go = () => (tr.scrollTop = tr.scrollHeight);
+    go();
+    requestAnimationFrame(() => {
+      go();
+      requestAnimationFrame(go);
+    });
+  }
+  setSelection(p: Pick | null) {
+    this.selection = p;
+    const el = this.el.querySelector<HTMLElement>(".selection")!;
+    el.hidden = !p;
+    if (p) {
+      el.querySelector(".sel-label")!.textContent = p.react?.components?.[0] ? `${p.react.components[0]} · ${p.short}` : p.short;
+      el.querySelector(".sel-text")!.textContent = p.text ? `"${p.text.slice(0, 60)}${p.text.length > 60 ? "…" : ""}"` : "";
+      this.input.placeholder = "Ask about this element, or tell the agent what to change";
+      this.input.focus();
+    } else this.input.placeholder = convStatus(this.conv) === "running" ? "Queue a follow-up" : "Send follow-up";
+  }
+  private selectionContext(): string | undefined {
+    const p = this.selection;
+    if (!p) return undefined;
+    const lines = [
+      `<selected_element url="${p.url}">`,
+      `The user picked this element in the browser tab and is asking about it.`,
+      `selector: ${p.selector}`,
+      p.react?.components?.length ? `react components (innermost first): ${p.react.components.join(" > ")}` : "",
+      p.react?.source ? `source: ${p.react.source}` : "",
+      `size: ${Math.round(p.rect.width)}x${Math.round(p.rect.height)} at (${Math.round(p.rect.x)}, ${Math.round(p.rect.y)})`,
+      p.attrs.length ? `attributes: ${p.attrs.join(" ")}` : "",
+      `computed: ${Object.entries(p.styles).map(([k, v]) => `${k}=${v}`).join("; ")}`,
+      p.text ? `text: ${p.text}` : "",
+      p.screenshot ? `screenshot of the element: ${p.screenshot} (Read it if the visual matters)` : "",
+      `outerHTML:`,
+      p.html,
+      `</selected_element>`,
+      `If the user asks where this lives, search this project for the selector, class names, text or component name and point to the file and line.`,
+    ];
+    return lines.filter(Boolean).join("\n");
+  }
+  private sync() {
+    const running = convStatus(this.conv) === "running";
+    this.sendBtn.title = running ? "Add to the queue (Enter)" : "Send (Enter)";
+    this.input.placeholder = this.selection ? "Ask about this element, or tell the agent what to change" : running ? "Queue a follow-up" : "Send follow-up";
+    this.stopBtn.hidden = !running;
+    this.spin.hidden = !running;
+    const s = session(this.task, this.conv);
+    const pick = resolveModel(s);
+    this.el.querySelector(".cmodel-name")!.textContent = modelChip(pick);
+    const n = compareModels().length;
+    const ccmp = this.el.querySelector<HTMLElement>(".ccmp")!;
+    ccmp.classList.toggle("on", this.cmpOn);
+    ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? String(n) : "";
+    if (this.cmpOn && !this.selection) this.input.placeholder = `Ask ${n} models, read only`;
+    else if (!this.selection && s.seed?.startsWith("<side_by_side_answers>")) this.input.placeholder = "Ask about the answers above";
+    // Context size and plan limits come from Claude Code; Cursor does not report them.
+    this.el.querySelector<HTMLElement>(".cctx")!.hidden = providerOf(pick) === "cursor";
+    // The count is what Claude is looking after beyond the conversation itself: running tasks and processes it left behind.
+    const busy = [...s.tasks.values()].filter((t) => t.status === "running").length + this.procs.filter((p) => p.orphan).length;
+    const cact = this.el.querySelector<HTMLElement>(".cact")!;
+    cact.querySelector(".cact-n")!.textContent = busy ? String(busy) : "";
+    cact.classList.toggle("busy", busy > 0);
+    if (!this.procsEl.hidden) this.renderProcs();
+    const u = usageOf(s);
+    const pct = Math.min(100, (u.ctx / u.window) * 100);
+    const ring = this.el.querySelector<HTMLElement>(".cctx")!;
+    ring.querySelector(".fg")!.setAttribute("stroke-dasharray", `${pct.toFixed(1)} 100`);
+    ring.classList.toggle("warn", pct >= 70 && pct < 90);
+    ring.classList.toggle("hot", pct >= 90);
+    ring.title = `Context ${pct.toFixed(0)}% used. Click for session and limits`;
+    this.onTitle();
+  }
+  // Steps through earlier prompts, but only when the caret is on the first line (going back) or the last (going forward), so multi-line editing still works.
+  private step(dir: 1 | -1): boolean {
+    const sent = session(this.task, this.conv).sent;
+    const v = this.input.value;
+    const { selectionStart: a, selectionEnd: b } = this.input;
+    if (a !== b) return false;
+    if (dir === 1 ? v.slice(0, a).includes("\n") : v.slice(a).includes("\n")) return false;
+    const next = this.recall + dir;
+    if (next < -1 || next >= sent.length || (this.recall === -1 && dir === -1)) return false;
+    if (this.recall === -1) this.draft = v;
+    this.recall = next;
+    this.input.value = next === -1 ? this.draft : sent[sent.length - 1 - next];
+    this.grow();
+    const end = this.input.value.length;
+    this.input.setSelectionRange(end, end);
+    return true;
+  }
+  private addImage(f: File) {
+    const r = new FileReader();
+    r.onload = async () => {
+      const url = String(r.result);
+      const path = await relay.agent.savePaste(url);
+      if (!path) return;
+      this.pasted.push({ path, url });
+      this.renderPasted();
+    };
+    r.readAsDataURL(f);
+  }
+  private renderPasted() {
+    this.pastedEl.hidden = !this.pasted.length;
+    this.pastedEl.replaceChildren(
+      ...this.pasted.map((im) => {
+        const chip = document.createElement("div");
+        chip.className = "pasted-chip";
+        const img = document.createElement("img");
+        img.src = im.url;
+        const x = document.createElement("button");
+        x.type = "button";
+        x.title = "Remove";
+        x.textContent = "×";
+        x.onclick = () => {
+          this.pasted = this.pasted.filter((o) => o !== im);
+          this.renderPasted();
+        };
+        chip.append(img, x);
+        return chip;
+      }),
+    );
+  }
+  // The box starts at one line and grows with the text, up to about eight lines.
+  private grow() {
+    this.input.style.height = "auto";
+    this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
+  }
+  private async send() {
+    const text = this.input.value.trim() || (this.pasted.length ? "See the attached image." : "");
+    if (!text) return;
+    this.closeSlash();
+    const s = session(this.task, this.conv);
+    if (s.sent[s.sent.length - 1] !== text) s.sent.push(text);
+    this.recall = -1;
+    if (this.localCommand(text)) {
+      this.input.value = "";
+      this.grow();
+      return;
+    }
+    // A slash command goes to Claude Code exactly as typed: the browser tab and picked element would end up in its arguments.
+    const isCommand = /^\/[^\s/]+(\s|$)/.test(text);
+    if (!s.title) {
+      s.title = text.replace(/\s+/g, " ").slice(0, 22);
+      this.onTitle();
+    }
+    this.input.value = "";
+    this.grow();
+    const item = {
+      text,
+      slot: this.attach.checked && !isCommand ? this.browserSlot() : undefined,
+      context: isCommand ? undefined : this.selectionContext(),
+      images: this.pasted.length ? this.pasted : undefined,
+      selLabel: this.selection ? (this.selection.react?.components?.[0] ? `${this.selection.react.components[0]} · ${this.selection.short}` : this.selection.short) : undefined,
+    };
+    this.setSelection(null);
+    this.pasted = [];
+    this.renderPasted();
+    if (this.cmpOn && !isCommand) return this.runCompare(item);
+    if (s.status === "running") enqueue(s, item);
+    else dispatch(s, item);
+  }
+  focus() {
+    this.input.focus();
+  }
+  title() {
+    // Later conversations are named by their first message so the tabs can be told apart.
+    return (this.conv !== this.task.id && sessions.get(this.conv)?.title) || "Agent";
+  }
+  dispose() {
+    this.offAgentChange();
+    clearInterval(this.procTimer);
+    this.toggleProcs(false);
+    this.togglePick(false);
+    for (const k of this.cmpKeys) {
+      const c = cmpCols.get(k);
+      if (c?.status === "running") relay.agent.cancel(this.task.id, k);
+      cmpCols.delete(k);
+    }
+    if (this.conv === this.task.id) return;
+    // Closing an extra conversation's tab ends it.
+    relay.agent.cancel(this.task.id, this.conv);
+    relay.agent.reset(this.task.id, this.conv);
+    dropConv(this.conv);
+  }
+}

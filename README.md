@@ -1,0 +1,70 @@
+# Relay
+
+A macOS desktop app that puts a Chromium browser, a Claude Code agent and a terminal in one window. The agent can see and drive the browser tab next to it, so it can check the page it is building, fill in a form or read a dashboard you are signed in to.
+
+Electron and TypeScript, no UI framework.
+
+## Requirements
+
+- macOS
+- Node 24 (`nvm use 24`)
+- The [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI (`claude`) on your PATH, signed in
+- Optional: the Cursor CLI (`agent`), to run Cursor models in the same chat
+
+## Run it
+
+```
+nvm use 24
+npm install
+npm start
+```
+
+For development, `npm run dev` rebuilds and restarts on every change. `npm run typecheck` runs the TypeScript compiler. `npm run package` builds `release/Relay-darwin-x64/Relay.app`.
+
+## What it does
+
+- **Projects.** Each project is a folder, optionally on its own git worktree and branch. Projects sit on the left edge, and a dot shows whether the agent is working (blue) or waiting for you (amber).
+- **Panes and tabs.** By default a browser sits on the left and the agent on the right. Every pane holds tabs: browser, agent, terminal or files. Split with cmd D (right) or cmd shift D (down), drag the divider to resize, and press cmd 0 to reset the layout.
+- **Agent with browser tools.** Claude Code runs headless in the project folder, with an MCP server (`src/mcp/server.ts`) that lets it snapshot, click, type, fill, scroll and screenshot in your browser tabs. It can also open new tabs.
+- **Inspect.** Use the toolbar button or cmd shift C, then click any element on a page. The element is attached to your next message with its selector, text, React component and source file when they are available.
+- **Design canvas.** Ask for a design, mockup or logo and the agent writes a `design/*.design.json` file. Relay opens it as a pannable, zoomable board of HTML artboards. You can edit it by hand, Figma style, with layers, an inspector, move, resize, rectangle and text tools, and undo. Edits are saved back into the same file.
+- **Previews.** Markdown, HTML, SVG and images open in a live preview tab (`relay://preview`) that reloads as the file changes.
+- **Start page.** The new tab page shows your bookmarks plus a small markets watchlist. The first time it opens, it imports bookmarks from Brave and Firefox, and reads their history to rank bookmarks by visit count. All of this stays on your machine.
+- **Passwords.** Press cmd K, choose Import passwords, and pick a CSV exported from Chrome or Firefox. Logins are stored in `~/.relay/logins.bin`, encrypted with the macOS keychain. Logins are only filled on the site they belong to. Relay never puts them in the agent's prompt, but once a password is filled into a page, the agent's browser tools can read that page. Delete the CSV after importing.
+- **Ad blocking.** Uses Ghostery's adblocker and can be turned off per site.
+- **cmd K** lists actions, projects and files.
+
+## Security model
+
+Relay is built for one person on their own machine, and it trusts the agent a lot:
+
+- Claude Code runs with `--permission-mode bypassPermissions`, and Cursor with `--force`. The agent can run any command in the project folder without asking.
+- With "Sees the browser tab" on, the text of the active page goes into the prompt. A malicious page can try prompt injection: hidden text that asks the agent to do something you did not ask for. The browser tools can act in signed-in tabs. Keep this in mind before you point the agent at pages you do not trust.
+- The browser tools are served on a `127.0.0.1` HTTP bridge, protected by a random token that is created at each launch.
+
+## Layout
+
+```
+src/main/main.ts           Electron main: projects, browser tabs (WebContentsView), ptys, agent processes, relay:// pages
+src/main/browser-tools.ts  The agent's browser tools, served over the local HTTP bridge
+src/mcp/server.ts          Tiny MCP stdio server that forwards tool calls to that bridge
+src/main/canvas.ts         The design canvas and its editor; canvas-save.ts writes hand edits back
+src/main/preview.ts        relay://preview for markdown, HTML and images
+src/main/start.ts          relay://start, the start page backend (src/start/ is its frontend)
+src/main/logins.ts         Encrypted password vault, CSV import, autofill
+src/main/inspect.ts        Element picker injected into pages
+src/main/adblock.ts        Ad and tracker blocking
+src/main/tv.ts             Send the current page to an LG webOS TV on the local network
+src/renderer/renderer.ts   The shell: pane tree, tabs, projects, cmd K, keys
+src/renderer/layout.ts     Pane tree model
+src/renderer/views/        One file per tab type
+src/renderer/styles.css    All styling, light and dark themes
+```
+
+State lives in `~/.relay/` (`state.json`, transcripts, logins). Pane layout is kept per project in localStorage.
+
+The code editor tab and the machine stats page exist but are turned off with the `FEATURES` flags in `src/renderer/types.ts`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

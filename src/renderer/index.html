@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com 'self' data:; img-src 'self' data: file:; script-src 'self'">
+<title>Relay</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="xterm.css">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell" id="shell">
+  <header class="top">
+    <button class="side-btn" id="sideBtn" title="Hide the sidebar (cmd B)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg></button>
+    <button class="proj" id="projBtn" title="Switch project (cmd P)"><span class="pdot" id="projDot"></span><span id="projName">No project</span><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6l4 4 4-4"/></svg></button>
+    <button class="branch" id="branchBtn" title="Switch git branch" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="6" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.6c0 2.4-3 2.2-7 3.6"/></svg><span id="branchName"></span><span class="bchg" id="branchChg"></span><svg class="ico chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6l4 4 4-4"/></svg></button>
+    <span class="meta" id="projMeta"></span>
+    <button class="search" id="searchBtn"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M13.5 13.5L10.5 10.5"/></svg><span>Actions and projects</span><kbd>⌘K</kbd></button>
+    <button class="pill usage" id="usageBtn" title="Claude usage"><span class="uempty">Claude usage</span></button>
+    <button class="pill keys-btn" id="keysBtn" title="Keyboard shortcuts (cmd /)" aria-label="Keyboard shortcuts"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="1.5" y="4" width="13" height="8.5" rx="1.8"/><path d="M4 6.6h.01M6.4 6.6h.01M8.8 6.6h.01M11.2 6.6h.01M4 9.4h.01M11.2 9.4h.01M6 9.9h3.6"/></svg></button>
+    <button class="pill" id="splitBtn" title="Split the focused pane (cmd D)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M8 3v10"/></svg>Split</button>
+    <button class="side-btn top-pin" id="topPinBtn" title="Hide this bar automatically (cmd shift B)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h10"/><path class="arrow" d="M8 13V6.5M5.2 9.3L8 6.5l2.8 2.8"/></svg></button>
+  </header>
+
+  <aside class="rail">
+    <div class="rail-drag"></div>
+    <button class="rail-new" id="railNew"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg>New Project<kbd>⌘O</kbd></button>
+    <div class="rail-label">Projects</div>
+    <div id="railProjects" class="rail-projects"></div>
+    <div class="rail-foot"><span id="stMem"></span><button class="theme-btn" id="themeBtn" title="Theme: system"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/></svg></button></div>
+  </aside>
+
+  <main class="work">
+    <div class="panes" id="panes"></div>
+  </main>
+</div>
+
+<div class="menu" id="addMenu" hidden>
+  <button data-kind="browser"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/></svg>Browser tab<kbd>⌘1</kbd></button>
+  <button data-kind="agent"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2l1.8 4.2L14 8l-4.2 1.8L8 14l-1.8-4.2L2 8l4.2-1.8z"/></svg>Agent<kbd>⌘2</kbd></button>
+  <button data-kind="terminal"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4l4 4-4 4M8 12h5"/></svg>Terminal<kbd>⌘3</kbd></button>
+  <button data-kind="files"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5V12a1 1 0 001 1h10a1 1 0 001-1V6a1 1 0 00-1-1H8L6.5 3.5H3a1 1 0 00-1 1z"/></svg>Files<kbd>⌘4</kbd></button>
+</div>
+
+<div class="switcher" id="switcher" hidden></div>
+
+<div class="menu branch-menu" id="branchMenu" hidden></div>
+
+<div class="overlay" id="finder" hidden>
+  <div class="finder">
+    <input id="finderInput" placeholder="Type an action or a project" spellcheck="false" autocomplete="off">
+    <div class="finder-list" id="finderList"></div>
+  </div>
+</div>
+
+<div class="overlay" id="keysSheet" hidden>
+  <div class="keys-sheet" role="dialog" aria-label="Keyboard shortcuts">
+    <div class="ks-head">
+      <h2>Keyboard shortcuts</h2>
+      <input class="ks-q" id="ksQuery" placeholder="Find a shortcut" spellcheck="false" autocomplete="off">
+    </div>
+    <div class="ks-body" id="ksBody"></div>
+    <div class="ks-foot">These work while a web page has the keyboard too, except where noted. <kbd>⌘/</kbd> opens this list.</div>
+  </div>
+</div>
+<div class="overlay" id="newTaskModal" hidden>
+  <form class="modal" id="newTaskForm">
+    <h2>New project</h2>
+    <label>Name<input id="ntName" placeholder="What you are working on" autocomplete="off"></label>
+    <label>Folder <span class="hint">optional, the agent and the terminal work here</span><span class="row"><span class="dwrap"><input id="ntCwd" placeholder="Start typing a folder, like ~/dev" autocomplete="off" spellcheck="false"><span class="dsug" id="ntSug" hidden></span></span><button type="button" class="pill" id="ntPick">Choose</button></span></label>
+    <label>Browser opens at<input id="ntUrl" placeholder="New tab" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" id="ntWorktree"><span>Work on a separate git branch and worktree</span></label>
+    <div class="err" id="ntError"></div>
+    <div class="row end"><button type="button" class="pill" id="ntCancel">Cancel</button><button type="submit" class="send">Create</button></div>
+  </form>
+</div>
+<script src="renderer.js"></script>
+</body>
+</html>

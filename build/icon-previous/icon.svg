@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="squircle"><rect width="1024" height="1024" rx="232"/></clipPath>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C1C1E"/><stop offset="1" stop-color="#0A0A0A"/></linearGradient>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <text x="492" y="770" text-anchor="middle" font-family="Didot, 'Bodoni 72', serif" font-weight="700" font-size="720" fill="#FFFFFF">R</text>
+    <circle cx="800" cy="724" r="46" fill="#0A84FF"/>
+  </g>
+</svg>

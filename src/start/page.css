@@ -1,0 +1,334 @@
+/* relay://start. Light and dark follow the app theme: main.ts sets nativeTheme.themeSource, which drives prefers-color-scheme here. */
+:root {
+  color-scheme: light dark;
+  --bg: #F7F7F7;
+  --panel: #FFFFFF;
+  --panel2: #F0F0F0;
+  --line: #E8E8E8;
+  --line2: #D8D8D8;
+  --ink: #111111;
+  --mut: #737373;
+  --faint: #A3A3A3;
+  --acc: #0A84FF;
+  --acc-soft: #E8F1FF;
+  --acc-line: #C7DDFF;
+  --on-acc: #FFFFFF;
+  --need: #F5A623;
+  --need-soft: #FFF4E0;
+  --up: #1A7F37;
+  --up-soft: #E6F6EA;
+  --down: #D0312D;
+  --down-soft: #FDEBEC;
+  --hover: rgba(0, 0, 0, .045);
+  --scrim: rgba(0, 0, 0, .22);
+  --seg-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 8px 24px rgba(0, 0, 0, .05);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, .18);
+  --logo-bg: #FFFFFF;
+  --logo-ink: #111111;
+  --sans: Geist, -apple-system, "Helvetica Neue", sans-serif;
+  --mono: "Geist Mono", "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141414;
+    --panel: #1B1B1B;
+    --panel2: #262626;
+    --line: #2A2A2A;
+    --line2: #3A3A3A;
+    --ink: #E6E6E6;
+    --mut: #8A8A8A;
+    --faint: #5E5E5E;
+    --acc: #4C9EFF;
+    --acc-soft: #15283F;
+    --acc-line: #23446B;
+    --on-acc: #FFFFFF;
+    --need: #F5A623;
+    --need-soft: #3A2A10;
+    --up: #4CC26B;
+    --up-soft: rgba(76, 194, 107, .14);
+    --down: #F2605C;
+    --down-soft: rgba(242, 96, 92, .14);
+    --hover: rgba(255, 255, 255, .06);
+    --scrim: rgba(0, 0, 0, .55);
+    --seg-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px rgba(0, 0, 0, .25);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, .6);
+    --logo-bg: #F4F5F7;
+    --logo-ink: #111111;
+  }
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0 }
+html, body, #app { height: 100% }
+html { background: var(--bg); color: var(--ink); font: 14px/1.4 var(--sans); -webkit-font-smoothing: antialiased; letter-spacing: -.005em }
+a { color: inherit; text-decoration: none }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer }
+input, select { font: inherit; color: inherit; background: none; border: 0; outline: none }
+svg { flex: none }
+::selection { background: var(--acc-soft) }
+.mono { font-family: var(--mono) }
+.up { color: var(--up) }
+.down { color: var(--down) }
+.fav { width: 16px; height: 16px; border-radius: 4px; display: block; flex: none }
+.lbl { font-size: 12px; font-weight: 500; color: var(--mut) }
+
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; font-weight: 500; color: var(--ink); white-space: nowrap }
+.btn:hover { border-color: var(--line2) }
+.btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc) }
+.btn.primary:hover { filter: brightness(1.08) }
+.btn.icon { width: 30px; padding: 0; justify-content: center; color: var(--mut) }
+.btn.icon:hover { color: var(--ink) }
+.icon-btn { width: 26px; height: 26px; border-radius: 6px; display: grid; place-items: center; color: var(--mut) }
+.icon-btn:hover { color: var(--ink); background: var(--hover) }
+.icon-btn.on { color: var(--need) }
+.kbd { font: 500 11px var(--mono); color: var(--faint); border: 1px solid var(--line); border-radius: 5px; padding: 2px 6px }
+.chip { display: inline-flex; align-items: center; font: 500 11.5px/1 var(--mono); padding: 4px 6px; border-radius: 5px; white-space: nowrap }
+.chip.up { background: var(--up-soft) }
+.chip.down { background: var(--down-soft) }
+.link { color: var(--acc); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 4px }
+.link:hover { text-decoration: underline }
+
+/* ---------- shell and tabs ---------- */
+.shell { height: 100%; display: flex; flex-direction: column }
+.top { height: 56px; flex: none; display: flex; align-items: center; justify-content: center; border-bottom: 1px solid var(--line); position: relative }
+.seg { display: flex; gap: 2px; background: var(--panel2); padding: 3px; border-radius: 9px }
+.seg button { padding: 5px 16px; border-radius: 7px; font-size: 13px; font-weight: 500; color: var(--mut) }
+.seg button:hover { color: var(--ink) }
+.seg button.on { background: var(--panel); color: var(--ink); box-shadow: var(--seg-shadow) }
+.top .when { position: absolute; right: 24px; font-size: 12.5px; color: var(--mut) }
+.view { flex: 1; min-height: 0; display: none }
+.view.on { display: flex }
+
+/* ---------- home ---------- */
+.home { overflow: auto; justify-content: center }
+.home-in { width: min(760px, calc(100vw - 48px)); padding: 13vh 0 60px }
+.search-box { position: relative; margin-bottom: 36px }
+.search { display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--mut); box-shadow: var(--shadow) }
+.search:focus-within { border-color: var(--acc-line); box-shadow: 0 0 0 3px var(--acc-soft) }
+.search input { flex: 1; min-width: 0; font-size: 16px; color: var(--ink) }
+.search input::placeholder { color: var(--mut) }
+.results { display: none; position: absolute; top: 58px; left: 0; right: 0; z-index: 20; padding: 6px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow-lg); max-height: 60vh; overflow: auto }
+.results.open { display: block }
+.res-group { font-size: 11.5px; font-weight: 500; color: var(--faint); padding: 10px 10px 4px }
+.res { display: flex; align-items: center; gap: 11px; padding: 8px 10px; border-radius: 8px; font-size: 13.5px; cursor: pointer }
+.res.sel { background: var(--acc-soft) }
+.res .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.res .t small { color: var(--mut); margin-left: 8px; font-size: 12px }
+.res .meta { font-size: 12px; color: var(--faint); white-space: nowrap }
+.res .ic { width: 16px; display: grid; place-items: center; color: var(--mut) }
+.res mark { background: none; color: var(--acc); font-weight: 500 }
+
+.pins { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 10px }
+.pin { position: relative; display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-size: 13px; font-weight: 500; min-width: 0 }
+.pin:hover { border-color: var(--line2) }
+.pin .n { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0 }
+.pin .x { position: absolute; top: -7px; right: -7px; width: 20px; height: 20px; border-radius: 50%; display: none; place-items: center; background: var(--panel); border: 1px solid var(--line2); color: var(--mut) }
+.pin .x:hover { color: var(--ink) }
+.pin:hover .x { display: grid }
+.pin.add { justify-content: center; border-style: dashed; background: none; color: var(--faint) }
+.pin.add:hover { color: var(--ink) }
+.pins-empty { grid-column: 1 / -1; font-size: 13px; color: var(--mut); padding: 14px; border: 1px dashed var(--line2); border-radius: 10px; text-align: center }
+
+.redis { margin-top: 36px; display: flex; align-items: center; gap: 14px; padding: 16px 18px; border-radius: 12px; border: 1px solid var(--line) }
+.redis .big { width: 28px; height: 28px; flex: none; display: grid; place-items: center }
+.redis .big .fav { width: 28px; height: 28px; border-radius: 7px }
+.redis .meta { flex: 1; min-width: 0 }
+.redis .k { font-size: 12px; color: var(--mut); margin-bottom: 2px }
+.redis .n { display: block; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.redis .n:hover { color: var(--acc) }
+.redis .acts { display: flex; gap: 6px; flex: none }
+
+/* ---------- library ---------- */
+.side { width: 248px; flex: none; border-right: 1px solid var(--line); padding: 16px 12px; overflow: auto; display: flex; flex-direction: column }
+.fi { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 7px; font-size: 13px; color: var(--ink); width: 100%; text-align: left }
+.fi:hover { background: var(--hover) }
+.fi svg { color: var(--mut) }
+.fi .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.fi .ct { font-size: 12px; color: var(--faint) }
+.fi.on { background: var(--acc-soft); color: var(--acc) }
+.fi.on svg, .fi.on .ct { color: var(--acc) }
+.fi.newf { color: var(--mut) }
+.fi.newf:hover { color: var(--ink) }
+.sep { height: 1px; background: var(--line); margin: 10px 10px; flex: none }
+.sub { font-size: 11.5px; color: var(--faint); padding: 12px 10px 4px }
+.side .src { margin-top: auto; padding: 16px 10px 4px; font-size: 12px; color: var(--faint); line-height: 1.6 }
+.side .src button { color: var(--acc); font-size: 12px; font-weight: 500 }
+.side .src button:hover { text-decoration: underline }
+
+.lmain { flex: 1; min-width: 0; overflow: auto; padding: 24px 40px 60px }
+.lh { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; min-height: 32px }
+.lh h2 { font-size: 20px; font-weight: 500; letter-spacing: -.015em; outline: none; border-radius: 5px; padding: 0 2px; margin-left: -2px }
+.lh h2[data-rename]:hover { background: var(--hover); cursor: text }
+.lh h2[contenteditable="true"] { box-shadow: 0 0 0 2px var(--acc-line) }
+.lh .cnt { color: var(--mut); font-size: 13px }
+.lh .acts { margin-left: auto; display: flex; gap: 8px; align-items: center }
+.lh select { height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; cursor: pointer }
+.lh select option { background: var(--panel); color: var(--ink) }
+.row { display: flex; align-items: center; gap: 12px; height: 42px; padding: 0 10px; margin: 0 -10px; border-radius: 7px; font-size: 13.5px; position: relative }
+.row + .row::before { content: ""; position: absolute; left: 10px; right: 10px; top: 0; border-top: 1px solid var(--line) }
+.row:hover { background: var(--hover) }
+.row:hover::before, .row:hover + .row::before { border-color: transparent }
+.row .n { flex: 1; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; outline: none; border-radius: 4px }
+.row .n[contenteditable="true"] { box-shadow: 0 0 0 2px var(--acc-line); padding: 0 4px; text-overflow: clip; cursor: text }
+.row .d { width: 200px; flex: none; color: var(--mut); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.row .t { width: 96px; flex: none; color: var(--faint); font-size: 12px; text-align: right }
+.row .ra { display: none; gap: 2px; flex: none }
+.row:hover .ra { display: flex }
+.row:hover .t { display: none }
+.lempty { color: var(--mut); font-size: 13px; padding: 40px 0; text-align: center }
+
+/* ---------- markets ---------- */
+.mk .wside { width: 340px; flex: none; border-right: 1px solid var(--line); padding: 16px 12px; overflow: auto }
+.wh { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px 8px }
+.wh + .wh, .sub + .wr { margin-top: 0 }
+.mstatus { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--mut); padding: 0 10px 14px }
+.mstatus i { width: 7px; height: 7px; border-radius: 50%; background: var(--faint) }
+.mstatus.open i { background: var(--up) }
+.wr { position: relative; display: grid; grid-template-columns: 56px minmax(0, 1fr) max-content 70px; gap: 0 8px; align-items: center; height: 44px; padding: 0 10px; border-radius: 7px; font-size: 13px; cursor: pointer }
+.wr:hover { background: var(--hover) }
+.wr.sel { background: var(--acc-soft) }
+.wr .s { font: 500 12.5px var(--mono) }
+.wr .nm { color: var(--mut); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 6px }
+.wr .p { font: 12.5px var(--mono); text-align: right }
+.wr .c { font: 12px var(--mono); text-align: right }
+.wr .x { position: absolute; left: -2px; top: 50%; margin-top: -9px; width: 18px; height: 18px; border-radius: 50%; display: none; place-items: center; background: var(--panel); border: 1px solid var(--line2); color: var(--mut) }
+.wr:hover .x { display: grid }
+.wr .x:hover { color: var(--ink) }
+.add-tick { padding: 0 4px 8px; position: relative }
+.add-tick .in { height: 36px; border-radius: 8px; border: 1px solid var(--acc-line); box-shadow: 0 0 0 3px var(--acc-soft); display: flex; align-items: center; gap: 10px; padding: 0 10px; color: var(--mut); background: var(--panel) }
+.add-tick .in input { flex: 1; min-width: 0; font-size: 13px; color: var(--ink) }
+.add-tick .list { margin-top: 6px }
+.add-tick .logo { width: 26px; height: 26px; border-radius: 6px; display: grid; place-items: center; font: 600 10px var(--sans); background: var(--panel2); color: var(--mut); flex: none }
+
+.mmain { flex: 1; min-width: 0; overflow: auto; padding: 24px 40px 60px }
+.ch .nm { font-size: 13px; color: var(--mut) }
+.ch .px { font: 500 34px/1.15 var(--mono); letter-spacing: -.02em; margin: 4px 0 4px }
+.ch .chg { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--mut) }
+.ranges { display: flex; gap: 4px; margin: 18px 0 8px }
+.ranges button { font: 12px var(--mono); padding: 4px 10px; border-radius: 6px; color: var(--mut) }
+.ranges button:hover { color: var(--ink) }
+.ranges button.on { background: var(--panel2); color: var(--ink) }
+/* The TradingView iframe declares no color-scheme; matching it here keeps its transparent background, or Chrome paints it white in dark mode. */
+.tv { height: 340px; margin: 0 -8px; color-scheme: light }
+.tv .tradingview-widget-container { height: 100% }
+.tvf { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--faint); padding: 6px 0 0 }
+.tvf a:hover { color: var(--ink) }
+
+/* earnings */
+.earn { margin-top: 32px; border-top: 1px solid var(--line); padding-top: 20px }
+.eh { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; flex-wrap: wrap }
+.eh h3 { font-size: 15px; font-weight: 500 }
+.eh .r { margin-left: auto; display: flex; align-items: center; gap: 8px }
+.eseg { display: flex; gap: 2px; background: var(--panel2); border-radius: 7px; padding: 2px }
+.eseg button { font-size: 12px; font-weight: 500; color: var(--mut); padding: 4px 10px; border-radius: 5px }
+.eseg button:hover { color: var(--ink) }
+.eseg .on { background: var(--panel); color: var(--ink); box-shadow: var(--seg-shadow) }
+.eload { font-size: 12px; color: var(--need) }
+.enote { font-size: 12px; color: var(--faint); margin-top: auto }
+.ul { display: flex; flex-direction: column }
+.ue { display: grid; grid-template-columns: 110px 30px 64px minmax(0, 1fr) 130px 90px; align-items: center; gap: 12px; height: 44px; padding: 0 10px; margin: 0 -10px; border-radius: 7px; font-size: 13px; cursor: pointer }
+.ue:hover { background: var(--hover) }
+.ue .d { color: var(--mut) }
+.ue .d.today { color: var(--acc); font-weight: 500 }
+.ue .s { font: 500 12.5px var(--mono) }
+.ue .n { color: var(--mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.ue .w { color: var(--mut); font-size: 12px; display: flex; align-items: center; gap: 6px }
+.ue .v { font: 12px var(--mono); text-align: right; white-space: nowrap }
+.uempty { font-size: 13px; color: var(--mut); padding: 12px 0 }
+
+.enav { display: flex; align-items: center; gap: 2px }
+.etoday { font-size: 12px; font-weight: 500; color: var(--mut); padding: 4px 8px; border-radius: 6px }
+.etoday:hover { color: var(--ink); background: var(--hover) }
+.emonth { font-size: 13px; color: var(--mut) }
+.ewk { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 8px 0 6px; padding: 0 10px; font-size: 11.5px; color: var(--faint) }
+.egrid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px }
+.ed { display: flex; flex-direction: column; gap: 6px; min-height: 92px; padding: 9px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); text-align: left; min-width: 0 }
+.ed:hover { border-color: var(--line2) }
+.ed.out { background: transparent; border-style: dashed; opacity: .5 }
+.ed.past .edh b { color: var(--mut) }
+.ed.today { border-color: var(--acc-line); box-shadow: 0 0 0 3px var(--acc-soft) }
+.ed.today .edh b { color: var(--acc) }
+.ed.sel { border-color: var(--acc) }
+.edh { display: flex; justify-content: space-between; align-items: baseline }
+.edh b { font: 500 15px/1 var(--sans) }
+.edh span { font: 11px var(--mono); color: var(--faint) }
+.ed.out .edh b { color: var(--faint) }
+.eg { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.egi { color: var(--faint); display: grid; place-items: center; width: 12px; flex: none }
+.els { display: flex; gap: 4px; align-items: center; min-width: 0; overflow: hidden }
+.emore { font: 10.5px var(--mono); color: var(--mut); padding: 0 2px; white-space: nowrap }
+.el { position: relative; width: 24px; height: 24px; border-radius: 6px; background: var(--logo-bg); display: grid; place-items: center; overflow: hidden; flex: none; border: 1px solid var(--line) }
+.el img { width: 78%; height: 78%; object-fit: contain; position: relative; z-index: 1 }
+.el i { position: absolute; font: 600 7px var(--sans); font-style: normal; letter-spacing: -.02em; color: var(--logo-ink); opacity: 0 }
+.el.nologo { background: var(--panel2) }
+.el.nologo i { opacity: 1; color: var(--mut) }
+.el.big { width: 30px; height: 30px; border-radius: 7px }
+.el.big i { font-size: 9px }
+.el.beat { box-shadow: 0 0 0 1.5px var(--up) }
+.el.miss { box-shadow: 0 0 0 1.5px var(--down) }
+.el.w { box-shadow: 0 0 0 2px var(--need) }
+.edet { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden }
+.edt { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--line) }
+.edt b { font-size: 14px; font-weight: 500; flex: 1 }
+.edt span { font-size: 12px; color: var(--mut) }
+.edl { max-height: 380px; overflow: auto; padding: 4px 8px 8px }
+.edg { display: flex; align-items: center; gap: 7px; padding: 12px 8px 6px; font-size: 11.5px; font-weight: 500; color: var(--faint) }
+.edg span { margin-left: auto }
+.er { display: grid; grid-template-columns: 30px minmax(0, 1fr) 76px 64px 64px 66px 24px; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer }
+.er:hover { background: var(--hover) }
+.er .s { min-width: 0 }
+.er .s b { font: 500 13px var(--sans); display: block }
+.er.w .s b { color: var(--need) }
+.er .s span { font-size: 11.5px; color: var(--mut); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.er .v { font: 12px var(--mono); text-align: right; white-space: nowrap }
+.er .v small { display: block; font: 500 10px var(--sans); color: var(--faint); margin-bottom: 2px }
+.er .sur { justify-self: end }
+.er .ea { color: var(--faint); display: grid; place-items: center; opacity: 0 }
+.er:hover .ea { opacity: 1; color: var(--ink) }
+.more { display: block; width: 100%; text-align: left; font-size: 12px; font-weight: 500; color: var(--acc); padding: 10px 8px 4px }
+.elegend { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; margin-top: 12px; font-size: 11.5px; color: var(--faint) }
+.elegend span { display: flex; gap: 6px; align-items: center }
+.elegend i { width: 10px; height: 10px; border-radius: 3px; background: var(--logo-bg); border: 1px solid var(--line) }
+.elegend .lw { box-shadow: 0 0 0 2px var(--need) }
+.elegend .lb { box-shadow: 0 0 0 1.5px var(--up) }
+.elegend .lm { box-shadow: 0 0 0 1.5px var(--down) }
+.elegend .src { margin-left: auto }
+
+/* ---------- drag and drop ---------- */
+.dragging { opacity: .4 }
+.drop-before { box-shadow: inset 0 2px 0 var(--acc) }
+.drop-after { box-shadow: inset 0 -2px 0 var(--acc) }
+.drop-left { box-shadow: -3px 0 0 var(--acc) }
+.drop-right { box-shadow: 3px 0 0 var(--acc) }
+.drop-into { background: var(--acc-soft) !important; color: var(--acc) }
+
+/* ---------- toast and add dialog ---------- */
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 8px); opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; padding: 9px 14px; border-radius: 9px; background: var(--ink); color: var(--bg); font-size: 13px; font-weight: 500; box-shadow: var(--shadow-lg); z-index: 60 }
+.toast.show { opacity: 1; transform: translate(-50%, 0) }
+.add-bm { position: fixed; inset: 0; z-index: 50; display: grid; place-items: start center; padding-top: 14vh; background: var(--scrim) }
+.add-bm[hidden] { display: none }
+.add-card { width: min(440px, calc(100vw - 40px)); padding: 22px; display: flex; flex-direction: column; gap: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-lg) }
+.add-card h3 { font-size: 15px; font-weight: 500 }
+.af { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 500; color: var(--mut) }
+.af[hidden] { display: none }
+.af input, .af select { height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line2); background: var(--bg); color: var(--ink); font: 13px var(--sans) }
+.af input:focus, .af select:focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft) }
+.af select option { background: var(--panel); color: var(--ink) }
+.apin { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink) }
+.aacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px }
+
+@media (max-width: 1100px) {
+  .mk .wside { width: 250px }
+  .wr { grid-template-columns: 50px minmax(0, 1fr) 62px }
+  .wr .nm { display: none }
+  .ue { grid-template-columns: 96px 30px 56px minmax(0, 1fr) 110px }
+  .ue .w { display: none }
+}
+@media (max-width: 900px) {
+  .side { width: 210px }
+  .row .d { display: none }
+  .lmain, .mmain { padding: 20px 20px 40px }
+  .ue { grid-template-columns: 84px 30px minmax(0, 1fr) max-content }
+  .ue .n { display: none }
+}

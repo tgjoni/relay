@@ -1,0 +1,15 @@
+node_modules/
+dist/
+release/
+.relay-state.json
+.backup-*/
+.DS_Store
+*.pyc
+__pycache__/
+.claude/settings.local.json
+.env
+.env.*
+
+# Private working files: design explorations contain real bookmarks, research is internal notes.
+design/
+research/

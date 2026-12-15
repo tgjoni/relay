@@ -1,0 +1,39 @@
+# Relay
+
+Relay is a macOS desktop app: a Chromium browser, a Claude Code agent and a terminal in one window. Electron, TypeScript, no UI framework. You are probably running inside the installed copy at /Applications/Relay.app while editing this repo, which is the dev copy.
+
+## Layout
+
+- `src/main/main.ts` Electron main process. Projects (called tasks in code), browser tabs as WebContentsViews, ptys, the Claude Code spawn, the `relay://` internal pages.
+- `src/main/browser-tools.ts` the tools Claude gets to act in the browser tab, served over a local HTTP bridge. `src/mcp/server.ts` is the tiny MCP stdio server that forwards to it.
+- `src/main/logins.ts` encrypted password vault, CSV import, autofill script. `src/main/inspect.ts` the element picker injected into pages.
+- `src/renderer/renderer.ts` the shell: pane tree, tabs, project switcher, cmd K, keys. `src/renderer/layout.ts` the pane tree model. `src/renderer/views/` one file per tab type: browser, agent, terminal, editor.
+- `src/main/canvas.ts` the design canvas served for `*.design.json` files: pages, artboards, notes, pan and zoom, plus a Figma style editor (layers from each artboard's DOM, inspector, move and resize, rect and text tools, color swaps, undo). Editable artboards load in `sandbox="allow-same-origin"` frames without scripts so the page can reach in; artboards with scripts stay view only. `src/main/canvas-save.ts` writes hand edits back into the file as small ops guarded by a per launch token, with a per artboard hash so an agent rewrite in between wins. The agent prompt in `main.ts` makes it the default for any design, logo or mockup request. Preview URLs are `relay://preview/?f=<path>`.
+- `src/renderer/styles.css` all styling. Light and dark themes (system, light or dark via the button in the top bar, `src/renderer/theme.ts`), Geist and Geist Mono, neutral greys, accent #0A84FF, amber #F5A623 for "your turn".
+- `src/renderer/types.ts` shared types and the `FEATURES` flags (editor and machine stats are off).
+- Logo: the official Relay logo is the Hypercube comet (a tesseract nucleus with a wake). Master files are in `build/logo/`, the icon source is `build/icon.svg` (render with `npm run icon`), and the previous R icon is kept in `build/icon-v1/` and `build/icon-previous/`. `tools/export-svgs.js <dir>` renders every SVG in a folder to a 1024px PNG.
+- State: `~/.relay/state.json`. Per project layout: localStorage key `relay.layout.<taskId>`.
+
+## Build and run
+
+- `nvm use 24` first. Node 18 is the system default and will not work.
+- `npm run build` bundles to `dist/` with esbuild. Always run it after editing, and fix any error it prints.
+- `npm run typecheck` runs `tsc` in strict mode (esbuild does not check types). Keep it clean.
+- `npm run dev` starts a dev instance that rebuilds and restarts itself on every change. Use this to see your work. It is a separate process from the installed app.
+- `npm run install-app` packages and replaces /Applications/Relay.app. Only do this when asked.
+- Never kill processes matching `Relay.app`. That is the app the user is driving you from. The dev instance is `Electron` under `node_modules`.
+
+## Verifying changes
+
+The dev instance exposes the Chrome DevTools Protocol when started with `--remote-debugging-port=9333` (electronmon passes args through: `npx electronmon . --remote-debugging-port=9333`). List targets with `curl -s 127.0.0.1:9333/json`. The shell page is the `file:///.../dist/index.html` target. Evaluate JavaScript in it to inspect the DOM. `window.relay` there is the preload bridge, usable for driving the app (`relay.tasks.list()`, `relay.term.write(...)`, and so on).
+
+Renderer console errors are echoed to the dev instance's stdout prefixed with `[renderer]`.
+
+## Rules
+
+- No emojis in code.
+- No em dashes anywhere, in code, copy or comments.
+- Keep all colors in the tokens at the top of styles.css (`:root` for light, `:root[data-theme="dark"]` for dark). Do not hard code colors elsewhere; the terminal theme in views/terminal.ts is the one exception.
+- Native browser views float above the DOM. Any new overlay, menu or modal must call `setOverlay(true)` while open and `setOverlay(false)` on close, or it renders underneath the page.
+- Anything injected into a web page (inspect, autofill, browser tools) must be self contained JavaScript in a template string, must not assume a framework, and must communicate back only through `console.log` markers prefixed `__RELAY_`.
+- Passwords: never log them, never write them unencrypted, never send them to the agent.
