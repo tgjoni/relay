@@ -55,7 +55,7 @@
   },
   "allowScripts": {
     "electron@45.2.1": true,
-    "esbuild@0.24.2": true,
+    "esbuild@0.28.2": true,
     "node-pty@1.1.0": true
   },
   "productName": "Relay",
