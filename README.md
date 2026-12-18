@@ -29,6 +29,7 @@ npm start
 - **Projects.** Each project is a folder, optionally on its own git worktree and branch. Projects sit on the left edge, and a dot shows whether the agent is working (blue) or waiting for you (amber).
 - **Panes and tabs.** By default a browser sits on the left and the agent on the right. Every pane holds tabs: browser, agent, terminal or files. Split with cmd D (right) or cmd shift D (down), drag the divider to resize, and press cmd 0 to reset the layout.
 - **Agent with browser tools.** Claude Code runs headless in the project folder, with an MCP server (`src/mcp/server.ts`) that lets it snapshot, click, type, fill, scroll and screenshot in your browser tabs. It can also open new tabs.
+- **Fork a conversation.** Hover a finished reply and choose Fork from here, or select words in it and choose Fork with this. A new tab continues from that reply, knows nothing after it, and leaves the original untouched. Pick any model for the fork: Claude Code to Claude Code copies the session (`--resume-session-at` with `--fork-session`); a fork into or out of Cursor starts with the earlier conversation as text.
 - **Inspect.** Use the toolbar button or cmd shift C, then click any element on a page. The element is attached to your next message with its selector, text, React component and source file when they are available.
 - **Design canvas.** Ask for a design, mockup or logo and the agent writes a `design/*.design.json` file. Relay opens it as a pannable, zoomable board of HTML artboards. You can edit it by hand, Figma style, with layers, an inspector, move, resize, rectangle and text tools, and undo. Edits are saved back into the same file.
 - **Previews.** Markdown, HTML, SVG and images open in a live preview tab (`relay://preview`) that reloads as the file changes.
@@ -43,7 +44,17 @@ Relay is built for one person on their own machine, and it trusts the agent a lo
 
 - Claude Code runs with `--permission-mode bypassPermissions`, and Cursor with `--force`. The agent can run any command in the project folder without asking.
 - With "Sees the browser tab" on, the text of the active page goes into the prompt. A malicious page can try prompt injection: hidden text that asks the agent to do something you did not ask for. The browser tools can act in signed-in tabs. Keep this in mind before you point the agent at pages you do not trust.
+- A fork that moves to the other agent (into or out of Cursor) sends it the conversation up to the fork point, including tool output, and says so before you send. Credentials it recognises (private keys, common token formats, passwords in URLs, `KEY=value` pairs named like secrets) are redacted first, and tool output is marked as data rather than instructions. Redaction is pattern based, so it is a safety net, not a guarantee.
 - The browser tools are served on a `127.0.0.1` HTTP bridge, protected by a random token that is created at each launch.
+
+## Tests
+
+- `npm run test:handoff` checks fork handoff redaction and fencing. No model calls; runs in CI.
+- `npm run eval:fork` checks the Claude Code fork primitive (what a fork knows, tool turns, forks of forks, a busy parent, another model, compaction). Needs a signed in `claude`.
+- `npm run e2e:fork` drives a dev instance through the real UI with throwaway state and checks forking end to end, including Cursor handoffs when the Cursor CLI is installed. Needs a signed in `claude`.
+- `node tools/smoke-test.mjs release/Relay-darwin-x64/Relay.app` launches a packaged build; CI runs it.
+
+The eval and end to end test make real model calls, so they are not part of CI.
 
 ## Layout
 
@@ -54,6 +65,7 @@ src/mcp/server.ts          Tiny MCP stdio server that forwards tool calls to tha
 src/main/canvas.ts         The design canvas and its editor; canvas-save.ts writes hand edits back
 src/main/preview.ts        relay://preview for markdown, HTML and images
 src/main/start.ts          relay://start, the start page backend (src/start/ is its frontend)
+src/main/handoff.ts        What a fork sends to another agent: redaction and fencing of the earlier conversation
 src/main/logins.ts         Encrypted password vault, CSV import, autofill
 src/main/inspect.ts        Element picker injected into pages
 src/main/adblock.ts        Ad and tracker blocking

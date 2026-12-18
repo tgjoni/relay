@@ -11,10 +11,18 @@ import { createAdblock } from "./adblock";
 import { previewResponse, previewable } from "./preview";
 import { startToolServer, TOOL_DEFS, Target } from "./browser-tools";
 import { sendToTv, listTvs, forgetTv, addTvByIp } from "./tv";
+import { buildHandoff } from "./handoff";
 import { initLogins, loadLogins, importCsv, loginsFor, loginById, sameSite, fillScript, autofillScript, count as loginCount, encrypted as loginsEncrypted } from "./logins";
 
 // providers: which agent a conversation belongs to, when it is not Claude Code. Keyed like sessions, with the project id for the first conversation.
-type Task = { id: string; name: string; cwd: string; url: string; sessionId?: string; sessions?: Record<string, string>; providers?: Record<string, "cursor">; createdAt: number };
+// forks: conversations started from a reply in another one. session and at are the parent's Claude Code session and the
+// assistant message the fork continues from; the fork's own session id lands in sessions once its first message starts it.
+// A Claude fork of a Claude parent runs natively (Claude Code copies the session). Any fork that crosses agents (into or
+// out of Cursor) is a handoff: a new conversation whose first message carries the parent's conversation up to the fork
+// point as text. at is a message uuid for a Claude parent and "turn:N" (after its Nth reply) for a Cursor parent; session
+// is empty for a Cursor parent. mode is decided by the first message.
+type Fork = { session: string; at: string; from: string; parentTitle: string; title?: string; createdAt: number; parentProvider?: "cursor"; mode?: "native" | "handoff" };
+type Task = { id: string; name: string; cwd: string; url: string; sessionId?: string; sessions?: Record<string, string>; providers?: Record<string, "cursor">; forks?: Record<string, Fork>; createdAt: number };
 type SlotState = { urls: string[]; active: number };
 type State = { tasks: Task[]; activeTaskId?: string; slots?: Record<string, SlotState> };
 
@@ -1010,6 +1018,9 @@ ipcMain.handle("tasks:delete", (_e, taskId: string) => {
     stopAgent(conv);
     agentTask.delete(conv);
   }
+  // Relay's own copies of the project's conversations (Cursor transcripts, fork snapshots) go with it.
+  const gone = state.tasks.find((t) => t.id === taskId);
+  if (gone) for (const conv of new Set([taskId, ...Object.keys(gone.sessions || {}), ...Object.keys(gone.providers || {}), ...Object.keys(gone.forks || {})])) dropRelayTranscript(conv);
   state.tasks = state.tasks.filter((t) => t.id !== taskId);
   if (state.activeTaskId === taskId) state.activeTaskId = state.tasks[0]?.id;
   saveState();
@@ -1205,11 +1216,27 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, error: "no task" };
   if (agents.get(conv)?.busy) return { ok: false, error: "The agent is already working in this conversation" };
-  const prompt = await buildPrompt(text, browserSlot, context, images);
+  const basePrompt = await buildPrompt(text, browserSlot, context, images);
   // A conversation belongs to one agent. The other one cannot pick up its session, so it is refused rather than started afresh.
   const want: "claude" | "cursor" = provider === "cursor" ? "cursor" : "claude";
   const bound = providerFor(task, conv);
   if (sessionFor(task, conv) && bound !== want) return { ok: false, error: `This conversation is with ${bound === "cursor" ? "Cursor" : "Claude Code"}. Start a new conversation to use ${want === "cursor" ? "Cursor" : "Claude Code"}.` };
+  // A fork is named by its first own message, kept here so its parent can list it before the fork's tab is opened.
+  const named = task.forks?.[conv];
+  if (named && !named.title) {
+    // Like the tab title: a quoted selection is skipped when the message says more.
+    const own = text.split("\n").filter((l) => !/^\s*>/.test(l)).join(" ").trim();
+    named.title = (own || text.replace(/^\s*>\s?/gm, "")).replace(/\s+/g, " ").trim().slice(0, 22);
+    saveState();
+  }
+  // A fork that has not run yet: native when Claude continues a Claude parent, otherwise a handoff.
+  const pendingFork = !sessionFor(task, conv) && !(want === "cursor" && readRelayTranscript(conv).length) ? task.forks?.[conv] : undefined;
+  if (pendingFork) {
+    pendingFork.mode = want === "claude" && pendingFork.session && !pendingFork.parentProvider ? "native" : "handoff";
+    saveState();
+  }
+  const handoff = pendingFork?.mode === "handoff" ? handoffText(conv, pendingFork) : "";
+  const prompt = handoff ? await buildPrompt(text, browserSlot, [handoff, context].filter(Boolean).join("\n\n"), images) : basePrompt;
   const userMsg = JSON.stringify({ type: "user", message: { role: "user", content: prompt } }) + "\n";
   const wantModel = model && /^[A-Za-z0-9._\[\]=,-]{1,80}$/.test(model) ? model : "";
   if (want === "cursor") return startCursorTurn(task, conv, text, prompt, wantModel);
@@ -1240,7 +1267,9 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
   }
   if (wantModel) args.push("--model", wantModel);
   const resumeId = conv === taskId ? task.sessionId : task.sessions?.[conv];
+  // A native fork starts as a copy of its parent cut at the chosen reply, under a new session id.
   if (resumeId) args.push("--resume", resumeId);
+  else if (pendingFork?.mode === "native") args.push("--resume", pendingFork.session, "--resume-session-at", pendingFork.at, "--fork-session");
   if (!existsSync(task.cwd)) {
     send("agent:event", { taskId, conv, ev: { type: "error", text: `This project's folder does not exist: ${task.cwd}. Close the project and open the folder again.` } });
     send("agent:status", { taskId, conv, status: "needs-you" });
@@ -1314,7 +1343,9 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
     if (!current()) return;
     const wasBusy = agent.busy;
     stopAgent(conv);
-    if (wasBusy && code && code !== 0) send("agent:event", { taskId, conv, ev: { type: "error", text: errBuf.trim() || `claude exited ${code}` } });
+    // --resume-session-at is not in claude --help, so an older or newer Claude Code may not know it.
+    const noForkFlag = pendingFork?.mode === "native" && /unknown option.*resume-session-at|resume-session-at.*(unknown|not supported)/i.test(errBuf);
+    if (wasBusy && code && code !== 0) send("agent:event", { taskId, conv, ev: { type: "error", text: noForkFlag ? "This version of Claude Code cannot fork a conversation (it does not know --resume-session-at). Update Claude Code, or start a new conversation." : errBuf.trim() || `claude exited ${code}` } });
     if (wasBusy) send("agent:status", { taskId, conv, status: "needs-you" });
   });
   return { ok: true };
@@ -1391,9 +1422,30 @@ function readRelayTranscript(conv: string): any[] {
   return out;
 }
 function dropRelayTranscript(conv: string) {
+  for (const f of [relayTranscriptFile(conv), forkSnapshotFile(conv)])
+    try {
+      unlinkSync(f);
+    } catch {}
+}
+// What a fork inherited, copied when it was made: the parent's history up to the fork point, in history's event shapes.
+const forkSnapshotFile = (conv: string) => path.join(relayTranscriptsDir, `${conv.replace(/[^A-Za-z0-9_-]/g, "_")}.fork.jsonl`);
+function writeForkSnapshot(conv: string, events: any[]) {
   try {
-    unlinkSync(relayTranscriptFile(conv));
+    mkdirSync(relayTranscriptsDir, { recursive: true });
+    writeFileSync(forkSnapshotFile(conv), events.map((e) => JSON.stringify(e)).join("\n") + "\n", { mode: 0o600 });
   } catch {}
+}
+function readForkSnapshot(conv: string): any[] {
+  try {
+    return readFileSync(forkSnapshotFile(conv), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+// The conversation a handoff fork carries into its first message. Long ones keep their most recent part. The
+// redaction and fencing that make it safe to send to another agent live in handoff.ts.
+function handoffText(conv: string, fork: Fork): string {
+  return buildHandoff(readForkSnapshot(conv), fork.parentTitle, fork.parentProvider === "cursor" ? "Cursor" : "Claude Code");
 }
 // One turn with Cursor. readOnly puts it in ask mode (no edits, no shell); ephemeral keeps it out of the saved state,
 // so a side by side run leaves no session or transcript behind.
@@ -1798,6 +1850,7 @@ ipcMain.handle("agent:reset", (_e, taskId: string, conv?: string) => {
   if (!conv || conv === taskId) delete task.sessionId;
   else if (task.sessions) delete task.sessions[conv];
   if (task.providers) delete task.providers[conv || taskId];
+  if (task.forks) delete task.forks[conv || taskId];
   dropRelayTranscript(conv || taskId);
   saveState();
 });
@@ -1814,11 +1867,13 @@ const SESSION_ID = /^[0-9a-f-]{36}$/i;
 // The prompt as the user typed it: Relay appends the browser tab and the picked element to what it sends.
 function promptText(content: any): string | null {
   const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n") : "";
-  const text = raw.split(/\n\n<(?:browser_tab|selected_element)[ >]/)[0].trim();
+  const text = raw.split(/\n\n<(?:browser_tab|selected_element|earlier_conversation)[ >]/)[0].trim();
   if (!text || /^<(command-|local-command|system-reminder)/.test(text) || text.startsWith("Caveat:")) return null;
   return text;
 }
-function readTranscript(cwd: string, id: string, maxBytes?: number): any[] {
+// stopAt ends the read after that message (a fork not yet started shows its parent up to there); cutAt marks where a
+// started fork's own conversation begins.
+function readTranscript(cwd: string, id: string, maxBytes?: number, opts: { stopAt?: string; cutAt?: string } = {}): any[] {
   if (!SESSION_ID.test(id)) return [];
   const file = path.join(transcriptDir(cwd), `${id}.jsonl`);
   if (!existsSync(file)) return [];
@@ -1833,7 +1888,7 @@ function readTranscript(cwd: string, id: string, maxBytes?: number): any[] {
       continue;
     }
     if (e.isSidechain || e.isMeta) continue;
-    if (e.type === "assistant") out.push({ type: "assistant", timestamp: e.timestamp, message: { content: (e.message?.content || []).filter((b: any) => b.type === "text" || b.type === "tool_use") } });
+    if (e.type === "assistant") out.push({ type: "assistant", uuid: e.uuid, timestamp: e.timestamp, message: { content: (e.message?.content || []).filter((b: any) => b.type === "text" || b.type === "tool_use") } });
     else if (e.type === "user") {
       const results = Array.isArray(e.message?.content) ? e.message.content.filter((b: any) => b.type === "tool_result") : [];
       // What a finished subagent reported about itself, so its card can show how long it took and how much it did.
@@ -1845,16 +1900,96 @@ function readTranscript(cwd: string, id: string, maxBytes?: number): any[] {
         if (text) out.push({ type: "prompt", text });
       }
     }
+    if (e.uuid && e.uuid === opts.stopAt) {
+      out.push({ type: "fork-cut" });
+      break;
+    }
+    if (e.uuid && e.uuid === opts.cutAt) out.push({ type: "fork-cut" });
   }
   return out;
 }
-// What a conversation said so far, so a reopened tab shows it again.
+// A reply can be forked only where it ended: an assistant message with text and no tool call. Cutting inside a turn
+// leaves a tool call without its result, which the forked agent reads as a failed tool.
+function forkPoint(cwd: string, session: string, at: string): boolean {
+  if (!SESSION_ID.test(session) || !SESSION_ID.test(at)) return false;
+  const file = path.join(transcriptDir(cwd), `${session}.jsonl`);
+  if (!existsSync(file)) return false;
+  // The message must be the last word of its turn: no tool call may follow it before the next prompt.
+  let found = false;
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!found && !line.includes(at)) continue;
+    let e: any;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (e.isSidechain) continue;
+    const blocks: any[] = Array.isArray(e.message?.content) ? e.message.content : [];
+    if (!found) {
+      if (e.uuid !== at) continue;
+      if (e.type !== "assistant" || !blocks.some((b) => b.type === "text") || blocks.some((b) => b.type === "tool_use")) return false;
+      found = true;
+      continue;
+    }
+    if (e.type === "user" && !e.isMeta && !blocks.some((b) => b.type === "tool_result")) return true;
+    if (e.type === "assistant" && blocks.some((b) => b.type === "tool_use")) return false;
+  }
+  return found;
+}
+// What a conversation said so far, so a reopened tab shows it again. A fork shows what it inherited, a cut line, then
+// its own part; a native fork's own transcript already holds the inherited part, so only the cut is marked there.
 ipcMain.handle("agent:history", (_e, taskId: string, conv?: string) => {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return [];
-  if (providerFor(task, conv || taskId) === "cursor") return readRelayTranscript(conv || taskId).slice(-600);
-  const id = !conv || conv === taskId ? task.sessionId : task.sessions?.[conv];
-  return id ? readTranscript(task.cwd, id).slice(-600) : [];
+  const key = conv || taskId;
+  const id = sessionFor(task, key);
+  const fork = task.forks?.[key];
+  if (fork?.mode === "native" && id) return readTranscript(task.cwd, id, undefined, { cutAt: fork.at }).slice(-600);
+  const own = providerFor(task, key) === "cursor" ? readRelayTranscript(key) : id ? readTranscript(task.cwd, id) : [];
+  if (!fork) return own.slice(-600);
+  return [...readForkSnapshot(key), { type: "fork-cut" }, ...own].slice(-600);
+});
+// Starts a new conversation from a reply in another one. What it inherits is copied now, so it survives the parent
+// being closed; nothing runs until its first message (see agent:send).
+ipcMain.handle("agent:fork", (_e, taskId: string, from: string, at: string, parentTitle: string) => {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) return { ok: false, error: "no task" };
+  const parent = task.forks?.[from];
+  let record: Fork;
+  let inherited: any[];
+  if (providerFor(task, from) === "cursor") {
+    // Cursor replies have no ids Relay can resume at, so a Cursor parent is cut after its Nth reply.
+    const n = /^turn:(\d{1,5})$/.exec(String(at));
+    const own = readRelayTranscript(from);
+    let seen = 0;
+    const cut = n ? own.findIndex((e) => e.type === "result" && ++seen === Number(n[1])) : -1;
+    if (cut < 0) return { ok: false, error: "A conversation can only be forked where a reply finished." };
+    inherited = [...(parent ? readForkSnapshot(from) : []), ...own.slice(0, cut).filter((e) => e.type !== "result")];
+    record = { session: "", at, from, parentTitle: "", parentProvider: "cursor", createdAt: Date.now() };
+  } else {
+    // A fork that has not sent anything yet forks from the same parent, since what it shows is the parent's history.
+    const session = sessionFor(task, from) || parent?.session;
+    if (!session || !SESSION_ID.test(session)) return { ok: false, error: "This conversation has not started yet, so there is nothing to fork." };
+    if (!forkPoint(task.cwd, session, at)) return { ok: false, error: "A conversation can only be forked where a reply finished." };
+    // A handoff parent's own transcript lacks what it inherited, so that comes from its snapshot.
+    const before = parent?.mode === "handoff" && sessionFor(task, from) ? readForkSnapshot(from) : [];
+    inherited = [...before, ...readTranscript(task.cwd, session, undefined, { stopAt: at }).filter((e) => e.type !== "fork-cut")];
+    record = { session, at, from, parentTitle: "", createdAt: Date.now() };
+    // Forking a Claude handoff fork natively would lose what it inherited, so it hands off too.
+    if (parent?.mode === "handoff" || parent?.parentProvider) record.parentProvider = parent.parentProvider;
+    if (parent?.mode === "handoff") record.session = "";
+  }
+  record.parentTitle = String(parentTitle || "").slice(0, 60);
+  const conv = Math.random().toString(36).slice(2, 10);
+  writeForkSnapshot(conv, inherited);
+  (task.forks ||= {})[conv] = record;
+  saveState();
+  return { ok: true, conv };
+});
+ipcMain.handle("agent:forks", (_e, taskId: string) => {
+  const task = state.tasks.find((t) => t.id === taskId);
+  return Object.entries(task?.forks || {}).map(([conv, f]) => ({ conv, ...f }));
 });
 // Earlier Claude Code conversations in this project's folder, newest first, including ones started in a terminal.
 ipcMain.handle("agent:sessions", async (_e, taskId: string) => {
@@ -1887,6 +2022,7 @@ ipcMain.handle("agent:adopt", (_e, taskId: string, conv: string, sessionId: stri
   else (task.sessions ||= {})[conv] = sessionId;
   // Only Claude Code sessions are listed in History, so the conversation is Claude's from here.
   if (task.providers) delete task.providers[conv];
+  if (task.forks) delete task.forks[conv];
   dropRelayTranscript(conv);
   saveState();
   return true;

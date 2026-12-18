@@ -1255,6 +1255,20 @@ document.addEventListener("relay:newagent", (e) => {
   const conv = (e as CustomEvent).detail.conv as string | undefined;
   if (l) addTab(l.id, mkTab("agent", { conv: conv && /^[a-z0-9]{1,12}$/.test(conv) ? conv : uid() }));
 });
+// Focuses the agent tab that holds a conversation, for links between a fork and its parent. Sets detail.found.
+document.addEventListener("relay:openconv", (e) => {
+  const detail = (e as CustomEvent).detail as { conv: string; found: boolean };
+  const task = current();
+  if (!layout || !task) return;
+  for (const l of leaves(layout)) {
+    const t = l.tabs.find((x) => x.kind === "agent" && (x.conv || task.id) === detail.conv);
+    if (!t) continue;
+    detail.found = true;
+    activateTab(l.id, t.id);
+    focusActive(l.id);
+    return;
+  }
+});
 // "History" in a Claude tab: pick an earlier Claude Code conversation from this project and continue it in a new tab.
 let resumeBox: HTMLElement | null = null;
 let resumeKey: ((e: KeyboardEvent) => void) | null = null;

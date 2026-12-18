@@ -64,6 +64,8 @@ contextBridge.exposeInMainWorld("relay", {
     history: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:history", taskId, conv),
     sessions: (taskId: string) => ipcRenderer.invoke("agent:sessions", taskId),
     adopt: (taskId: string, conv: string, sessionId: string) => ipcRenderer.invoke("agent:adopt", taskId, conv, sessionId),
+    fork: (taskId: string, from: string, at: string, parentTitle: string) => ipcRenderer.invoke("agent:fork", taskId, from, at, parentTitle),
+    forks: (taskId: string) => ipcRenderer.invoke("agent:forks", taskId),
     onEvent: on("agent:event"),
     onStatus: on("agent:status"),
   },

@@ -41,6 +41,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Fork handoff redaction tests
+        run: npm run test:handoff
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 

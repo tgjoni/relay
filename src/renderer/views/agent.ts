@@ -5,7 +5,10 @@ import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDia
 import { SubCard, Sub } from "./agents-card";
 
 export type AgentStatus = "idle" | "running" | "needs-you";
-type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup };
+type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup; forkAt?: string; cursorTurns?: number; fork?: ForkInfo; draft?: string };
+// A conversation started from a reply in another one: the parent conversation, the reply and what the parent was called.
+type ForkInfo = { from: string; at: string; parentTitle: string; parentProvider?: Provider };
+type ForkRecord = ForkInfo & { conv: string; title?: string };
 // Work Claude Code reports on its own: subagents, background shells, monitors.
 type BgTask = { id: string; type: string; desc: string; status: string; started: number; ended?: number; background?: boolean; toolUseId?: string };
 type Pasted = { path: string; url: string };
@@ -241,6 +244,7 @@ const inline = (s: string) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").re
 // Your message as a bubble, with the time and what Claude could see as plain text underneath.
 // While Claude works on it, the footer becomes the live status instead of recolouring the whole card.
 function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?: boolean }) {
+  s.forkAt = undefined;
   const el = document.createElement("div");
   el.className = "msg user";
   const body = document.createElement("div");
@@ -550,6 +554,12 @@ function append(conv: string, ev: any) {
     }
   }
   if (ev.type === "assistant") {
+    // Where this reply can be forked: its latest message with text and no tool call (see forkPoint in main).
+    const blocks: any[] = ev.message?.content || [];
+    // A tool call after the text means the reply went on working; if it ends without more text it cannot be forked.
+    // Cursor conversations are forked by reply number instead (see the result below), so their ids are not used.
+    if (!ev.parent_tool_use_id && blocks.some((b) => b.type === "tool_use")) s.forkAt = undefined;
+    else if (ev.uuid && !ev.parent_tool_use_id && s.provider !== "cursor" && blocks.some((b) => b.type === "text")) s.forkAt = ev.uuid;
     for (const block of ev.message?.content || []) {
       if (block.type === "text" && block.text.trim()) {
         if (s.stream) {
@@ -636,6 +646,19 @@ function append(conv: string, ev: any) {
     const dur = ev.duration_ms != null ? ` · ${(ev.duration_ms / 1000).toFixed(0)}s` : "";
     el.innerHTML = `<span class="dot"></span><b>Your turn</b>${dur}${cost}`;
     add(el);
+    // Main counts the replies in Relay's own Cursor transcript, which a stopped turn never reaches.
+    if (s.provider === "cursor" && ev.subtype !== "stopped") {
+      s.cursorTurns = (s.cursorTurns || 0) + 1;
+      s.forkAt = `turn:${s.cursorTurns}`;
+    }
+    forkRow(s, el);
+  } else if (ev.type === "fork-cut") {
+    forkRow(s);
+    s.cursorTurns = 0;
+    const el = document.createElement("div");
+    el.className = "fork-cut";
+    el.textContent = "This conversation starts here";
+    add(el);
   } else if (ev.type === "error") {
     const el = document.createElement("div");
     el.className = "error";
@@ -654,6 +677,7 @@ relay.agent.onEvent(({ taskId, conv, ev }: any) => {
 relay.agent.onStatus(({ taskId, conv, status }: any) => {
   const s = sessions.get(conv || taskId);
   if (!s) return;
+  if (s.fork && s.status !== status) refreshForkChips(s.task.id);
   s.status = status;
   s.lastAt = Date.now();
   if (status !== "running" && s.thinking) {
@@ -721,6 +745,56 @@ function drain(s: Session) {
   dispatch(s, q);
 }
 // Puts the prompt in the transcript, marks it as the one in progress, and hands it to the agent.
+// A conversation is named by its first message; quoted lines (a fork's "> ..." selection) are skipped when there is more.
+export const titleOf = (text: string) => {
+  const own = text.split("\n").filter((l) => !/^\s*>/.test(l)).join(" ").trim();
+  return (own || text.replace(/^\s*>\s?/gm, "")).replace(/\s+/g, " ").trim().slice(0, 22);
+};
+// ---------- forks: a new conversation from a finished reply ----------
+const FORK_ICON = `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="11.5" cy="3.5" r="1.6"/><circle cx="8" cy="12.5" r="1.6"/><path d="M4.5 5.1v.9a2 2 0 002 2h3a2 2 0 002-2v-.9M8 8v2.9"/></svg>`;
+// Puts a Fork button where the reply ended: inside its "Your turn" line when live, on a row of its own when replayed.
+function forkRow(s: Session, host?: HTMLElement) {
+  const at = s.forkAt;
+  s.forkAt = undefined;
+  if (!at) return;
+  let row = host;
+  if (!row) {
+    row = document.createElement("div");
+    row.className = "fork-end";
+    s.transcript.insertBefore(row, s.thinking || s.queueEl);
+  }
+  row.dataset.forkAt = at;
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "fork-btn";
+  b.title = "Start a new conversation that knows everything up to here";
+  b.innerHTML = `${FORK_ICON}Fork from here`;
+  const kids = document.createElement("span");
+  kids.className = "fork-kids";
+  row.append(b, kids);
+}
+// The "Forked" links under each reply that has forks, for every open conversation in a project.
+async function refreshForkChips(taskId: string) {
+  const list: ForkRecord[] = await relay.agent.forks(taskId).catch(() => []);
+  for (const s of ofTask(taskId)) {
+    s.transcript.querySelectorAll<HTMLElement>("[data-fork-at]").forEach((row) => {
+      const kids = row.querySelector<HTMLElement>(".fork-kids");
+      if (!kids) return;
+      const mine = list.filter((f) => f.from === s.conv && f.at === row.dataset.forkAt);
+      row.classList.toggle("has-forks", mine.length > 0);
+      kids.innerHTML = mine.map((f) => `<button type="button" class="fork-kid" data-conv="${esc(f.conv)}"><span class="fork-dot ${sessions.get(f.conv)?.status || "idle"}"></span>${esc(sessions.get(f.conv)?.title || f.title || `Fork of ${f.parentTitle}`)}</button>`).join("");
+    });
+  }
+}
+function lineageBar(s: Session) {
+  if (!s.fork || s.transcript.querySelector(".fork-from")) return;
+  s.transcript.querySelector(".agent-empty")?.remove();
+  const el = document.createElement("div");
+  el.className = "fork-from";
+  el.innerHTML = `${FORK_ICON}<span>Forked from <b>${esc(s.fork.parentTitle)}</b></span><button type="button" class="fork-parent">Open parent</button><span class="fork-note" hidden></span>`;
+  s.transcript.prepend(el);
+}
+
 function dispatch(s: Session, item: Omit<Queued, "el">) {
   s.paused = false;
   s.transcript.querySelector(".agent-empty")?.remove();
@@ -949,6 +1023,7 @@ export class AgentTab implements View {
     this.el.className = "agent-host";
     this.el.innerHTML = `
       <div class="transcripts"></div>
+      <button type="button" class="fork-pill" hidden>${FORK_ICON}Fork with this</button>
       <form class="composer">
         <div class="selection" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 4-4.5 1.5L7 13z"/></svg><span class="sel-label"></span><span class="sel-text"></span><button type="button" class="sel-x" title="Remove">×</button></div>
         <div class="pasted" hidden></div>
@@ -973,6 +1048,29 @@ export class AgentTab implements View {
         </div>
       </form>`;
     this.body = this.el.querySelector(".transcripts")!;
+    // Fork buttons, the links to forks under a reply, and the way back to the parent.
+    this.body.addEventListener("click", (e) => {
+      const t = e.target as Element;
+      const b = t.closest<HTMLElement>(".fork-btn");
+      const at = b?.closest<HTMLElement>("[data-fork-at]")?.dataset.forkAt;
+      if (b && at) return void this.fork(at);
+      const kid = t.closest<HTMLElement>(".fork-kid");
+      if (kid?.dataset.conv) return void this.openConv(kid.dataset.conv);
+      const up = t.closest<HTMLButtonElement>(".fork-parent");
+      const from = sessions.get(this.conv)?.fork?.from;
+      if (up && from && !this.openConv(from)) {
+        up.textContent = "Parent is closed";
+        up.disabled = true;
+      }
+    });
+    const pill = this.el.querySelector<HTMLElement>(".fork-pill")!;
+    pill.addEventListener("mousedown", (e) => e.preventDefault());
+    pill.onclick = () => {
+      pill.hidden = true;
+      if (pill.dataset.at) this.fork(pill.dataset.at, pill.dataset.quote);
+      window.getSelection()?.removeAllRanges();
+    };
+    document.addEventListener("selectionchange", this.onSelectSoon);
     this.input = this.el.querySelector("textarea")!;
     this.sendBtn = this.el.querySelector(".send")!;
     this.spin = this.el.querySelector(".cspin")!;
@@ -1197,8 +1295,9 @@ export class AgentTab implements View {
   // A conversation that has started stays with its agent; a model from the other agent opens a new conversation using it.
   private pickModel(id: string) {
     const s = session(this.task, this.conv);
-    // Slash commands like /model land in the input history but do not start a conversation.
-    const started = s.provider || s.transcript.querySelector(".msg.user");
+    // Slash commands like /model land in the input history but do not start a conversation. A fork has started only once
+    // it has a message of its own; until then it can go to either agent (see agent:send in main).
+    const started = s.fork ? s.transcript.querySelector(".fork-cut ~ .msg.user") : s.provider || s.transcript.querySelector(".msg.user");
     if (started && providerOf(id) !== (s.provider || providerOf(resolveModel(s)))) {
       currentModel = id;
       localStorage.setItem("relay.model", id);
@@ -1466,11 +1565,64 @@ export class AgentTab implements View {
     this.sync();
     this.toBottom();
     const s = session(this.task, this.conv);
+    if (s.draft) {
+      this.input.value = s.draft;
+      s.draft = undefined;
+      this.grow();
+      this.input.focus();
+      this.input.setSelectionRange(this.input.value.length, this.input.value.length);
+    }
     if (!s.loaded) {
       s.loaded = true;
       this.restore(s);
     }
   }
+  // A new tab with a conversation that continues from the reply at `at`, optionally quoting a phrase from it.
+  private async fork(at: string, quote?: string) {
+    const s = session(this.task, this.conv);
+    const parentTitle = s.title || this.title();
+    const r = await relay.agent.fork(this.task.id, this.conv, at, parentTitle).catch((e: any) => ({ ok: false, error: String(e?.message || e) }));
+    if (!r?.ok) return append(this.conv, { type: "error", text: r?.error || "Could not fork this conversation." });
+    const f = session(this.task, r.conv);
+    f.fork = { from: this.conv, at, parentTitle, parentProvider: s.provider === "cursor" ? "cursor" : undefined };
+    // The fork starts on the parent's model but is not bound to its agent: its first message picks Claude or Cursor.
+    f.model = s.model ?? resolveModel(s);
+    if (quote) f.draft = quote.trim().split("\n").map((l) => `> ${l}`).join("\n") + "\n\n";
+    document.dispatchEvent(new CustomEvent("relay:newagent", { detail: { el: this.el, conv: r.conv } }));
+    refreshForkChips(this.task.id);
+  }
+  // Focuses the tab that holds a conversation. False when no open tab has it.
+  private openConv(conv: string): boolean {
+    const detail = { conv, found: false };
+    document.dispatchEvent(new CustomEvent("relay:openconv", { detail }));
+    return detail.found;
+  }
+  // Selecting words in a finished reply offers to fork from that reply with the words quoted.
+  private onSelect = () => {
+    const pill = this.el.querySelector<HTMLElement>(".fork-pill")!;
+    const sel = window.getSelection();
+    const text = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+    const node = text && sel!.rangeCount ? sel!.getRangeAt(0).commonAncestorContainer : null;
+    const msg = node ? ((node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(".msg.assistant") ?? null) : null;
+    const s = session(this.task, this.conv);
+    let at: string | undefined;
+    if (msg && s.transcript.contains(msg)) {
+      // The fork point is the end of the reply the words are in: the first fork row after them.
+      for (const row of s.transcript.querySelectorAll<HTMLElement>("[data-fork-at]"))
+        if (msg.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          at = row.dataset.forkAt;
+          break;
+        }
+    }
+    if (!at) return void (pill.hidden = true);
+    const rect = sel!.getRangeAt(0).getBoundingClientRect();
+    const host = this.el.getBoundingClientRect();
+    pill.hidden = false;
+    pill.style.left = `${Math.max(8, Math.min(rect.left - host.left + rect.width / 2 - 60, host.width - 140))}px`;
+    pill.style.top = `${Math.max(8, rect.top - host.top - 36)}px`;
+    pill.dataset.at = at;
+    pill.dataset.quote = text.slice(0, 2000);
+  };
   // Claude Code keeps the whole conversation on disk, so a reopened tab replays it from there.
   private async restore(s: Session) {
     // Main remembers which agent a saved conversation belongs to.
@@ -1479,17 +1631,32 @@ export class AgentTab implements View {
       s.provider = bound.provider;
       this.sync();
     }
+    if (this.conv !== this.task.id && !s.fork) {
+      const f = ((await relay.agent.forks(this.task.id).catch(() => [])) as ForkRecord[]).find((x) => x.conv === this.conv);
+      if (f) s.fork = { from: f.from, at: f.at, parentTitle: f.parentTitle, parentProvider: f.parentProvider };
+    }
+    lineageBar(s);
+    this.sync();
+    this.onTitle();
     const events: any[] = await relay.agent.history(this.task.id, this.conv);
     if (!events.length || s.transcript.querySelector(".msg.user")) return;
+    // A fork is named by its own first message, not by the one it inherited from its parent.
+    let own = !s.fork;
     for (const ev of events) {
       if (ev.type === "prompt") {
+        forkRow(s);
         s.card = undefined;
         endGroup(s);
         userMsg(s, ev.text);
         s.sent.push(ev.text);
-        s.title ||= ev.text.replace(/\s+/g, " ").slice(0, 22);
-      } else append(s.conv, ev);
+        if (own) s.title ||= titleOf(ev.text);
+      } else {
+        if (ev.type === "fork-cut") own = true;
+        append(s.conv, ev);
+      }
     }
+    if (s.status !== "running") forkRow(s);
+    refreshForkChips(this.task.id);
     // Anything the replay left open was cut off when that run ended.
     if (s.status !== "running") for (const x of s.subs.values()) if (x.status === "running") {
       x.status = "stopped";
@@ -1554,6 +1721,14 @@ export class AgentTab implements View {
     const s = session(this.task, this.conv);
     const pick = resolveModel(s);
     this.el.querySelector(".cmodel-name")!.textContent = modelChip(pick);
+    // A fork that will cross to the other agent sends it a copy of the conversation; say so before the first message.
+    const note = s.transcript.querySelector<HTMLElement>(".fork-from .fork-note");
+    if (note && s.fork) {
+      const to = providerOf(pick);
+      const crossing = !s.transcript.querySelector(".fork-cut ~ .msg.user") && (to === "cursor" || s.fork.parentProvider === "cursor") && to !== s.fork.parentProvider;
+      note.hidden = !crossing;
+      note.textContent = crossing ? `Your first message sends this conversation up to here to ${to === "cursor" ? "Cursor" : "Claude Code"}, including tool output, with credentials it recognises redacted.` : "";
+    }
     const n = compareModels().length;
     const ccmp = this.el.querySelector<HTMLElement>(".ccmp")!;
     ccmp.classList.toggle("on", this.cmpOn);
@@ -1646,7 +1821,7 @@ export class AgentTab implements View {
     // A slash command goes to Claude Code exactly as typed: the browser tab and picked element would end up in its arguments.
     const isCommand = /^\/[^\s/]+(\s|$)/.test(text);
     if (!s.title) {
-      s.title = text.replace(/\s+/g, " ").slice(0, 22);
+      s.title = titleOf(text);
       this.onTitle();
     }
     this.input.value = "";
@@ -1670,7 +1845,9 @@ export class AgentTab implements View {
   }
   title() {
     // Later conversations are named by their first message so the tabs can be told apart.
-    return (this.conv !== this.task.id && sessions.get(this.conv)?.title) || "Agent";
+    const s = sessions.get(this.conv);
+    if (this.conv === this.task.id) return "Agent";
+    return s?.title || (s?.fork ? `Fork of ${s.fork.parentTitle}` : "Agent");
   }
   dispose() {
     this.offAgentChange();
@@ -1682,10 +1859,18 @@ export class AgentTab implements View {
       if (c?.status === "running") relay.agent.cancel(this.task.id, k);
       cmpCols.delete(k);
     }
+    document.removeEventListener("selectionchange", this.onSelectSoon);
+    clearTimeout(this.selTimer);
     if (this.conv === this.task.id) return;
     // Closing an extra conversation's tab ends it.
     relay.agent.cancel(this.task.id, this.conv);
-    relay.agent.reset(this.task.id, this.conv);
+    const taskId = this.task.id;
+    Promise.resolve(relay.agent.reset(taskId, this.conv)).then(() => refreshForkChips(taskId));
     dropConv(this.conv);
   }
+  private selTimer: any;
+  private onSelectSoon = () => {
+    clearTimeout(this.selTimer);
+    this.selTimer = setTimeout(this.onSelect, 120);
+  };
 }
