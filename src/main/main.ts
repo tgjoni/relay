@@ -150,7 +150,7 @@ const sessionFor = (task: Task, conv: string) => (conv === task.id ? task.sessio
 const providerFor = (task: Task, conv: string): "claude" | "cursor" => task.providers?.[conv] || "claude";
 
 // ---- internal pages: relay://start, relay://preview, relay://stats ----
-protocol.registerSchemesAsPrivileged([{ scheme: "relay", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
+protocol.registerSchemesAsPrivileged([{ scheme: "relay", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 function registerProtocol() {
   protocol.handle("relay", async (req) => {
     const u = new URL(req.url);
@@ -1897,9 +1897,17 @@ const SESSION_ID = /^[0-9a-f-]{36}$/i;
 // The prompt as the user typed it: Relay appends the browser tab and the picked element to what it sends.
 function promptText(content: any): string | null {
   const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n") : "";
-  const text = raw.split(/\n\n<(?:browser_tab|selected_element|earlier_conversation)[ >]/)[0].trim();
+  const text = raw.split(/\n\n(?:<(?:browser_tab|selected_element|earlier_conversation)[ >]|The user attached (?:an image|images)\. )/)[0].trim();
   if (!text || /^<(command-|local-command|system-reminder)/.test(text) || text.startsWith("Caveat:")) return null;
   return text;
+}
+// Images pasted into the composer, from the list Relay appends to the prompt, so a reopened conversation still shows them.
+function pastedImages(content: any): string[] | undefined {
+  const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n") : "";
+  const m = /\n\nThe user attached (?:an image|images)\. View (?:it|them) with the Read tool:\n((?:- .+(?:\n|$))+)/.exec(raw);
+  const dir = path.join(stateDir, "pastes") + path.sep;
+  const list = m ? m[1].split("\n").map((l) => l.replace(/^- /, "").trim()).filter((f) => f.startsWith(dir) && existsSync(f)) : [];
+  return list.length ? list : undefined;
 }
 // stopAt ends the read after that message (a fork not yet started shows its parent up to there); cutAt marks where a
 // started fork's own conversation begins.
@@ -1927,7 +1935,7 @@ function readTranscript(cwd: string, id: string, maxBytes?: number, opts: { stop
       if (results.length) out.push({ type: "user", timestamp: e.timestamp, tool_use_result, message: { content: results.map((b: any) => ({ ...b, content: Array.isArray(b.content) ? b.content.map((c: any) => ({ text: String(c.text || "").slice(0, 4000) })) : String(b.content ?? "").slice(0, 4000) })) } });
       else {
         const text = promptText(e.message?.content);
-        if (text) out.push({ type: "prompt", text });
+        if (text) out.push({ type: "prompt", text, images: pastedImages(e.message?.content) });
       }
     }
     if (e.uuid && e.uuid === opts.stopAt) {
@@ -2348,7 +2356,7 @@ app.whenReady().then(async () => {
     const task = state.tasks.find((t) => t.id === taskId);
     if (!task) return "Unknown project.";
     const file = path.isAbsolute(rel) ? rel : path.join(task.cwd, rel);
-    if (!previewable(file)) return "Only .html, .md, .svg, .png, .jpg, .gif and .webp files can be previewed.";
+    if (!previewable(file)) return "Only .html, .md, .svg, .png, .jpg, .gif, .webp, .mp4, .mov and .webm files can be previewed.";
     if (!existsSync(file)) return `${file} does not exist yet. Write the file first.`;
     send("preview:open", { taskId, file });
     return `Opened ${file} in a new tab. It reloads when the file changes.`;

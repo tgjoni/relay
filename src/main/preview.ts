@@ -6,12 +6,49 @@ import { marked } from "marked";
 import { isDesign, canvasPage } from "./canvas";
 import { saveDesign } from "./canvas-save";
 
-export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp"];
+export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "mp4", "m4v", "mov", "webm"];
 export const previewable = (file: string) => isDesign(file) || PREVIEW_EXTS.includes(file.split(".").pop()?.toLowerCase() || "");
 export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}`;
 
 const IMAGE_TYPES: Record<string, string> = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 const imageType = (file: string) => IMAGE_TYPES[file.split(".").pop()?.toLowerCase() || ""];
+const VIDEO_TYPES: Record<string, string> = { mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", webm: "video/webm" };
+const videoType = (file: string) => VIDEO_TYPES[file.split(".").pop()?.toLowerCase() || ""];
+
+// Serves a video with byte range support, so the player can seek without reading the whole file.
+async function videoFile(file: string, type: string, req?: Request): Promise<Response> {
+  let size: number;
+  try {
+    size = (await fs.stat(file)).size;
+  } catch {
+    return new Response("Not found", { status: 404 });
+  }
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req?.headers.get("range") || "");
+  let start = 0, end = size - 1, status = 200;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) {
+      start = Number(m[1]);
+      if (m[2]) end = Math.min(Number(m[2]), size - 1);
+    } else start = Math.max(0, size - Number(m[2]));
+    // Cap each chunk so a long video is never read into memory at once.
+    end = Math.min(end, start + 8 * 1024 * 1024 - 1);
+    if (start >= size || start > end) return new Response(null, { status: 416, headers: { "content-range": `bytes */${size}` } });
+    status = 206;
+  } else end = Math.min(end, 8 * 1024 * 1024 - 1);
+  const fh = await fs.open(file, "r");
+  try {
+    const buf = Buffer.alloc(end - start + 1);
+    await fh.read(buf, 0, buf.length, start);
+    const headers: Record<string, string> = { "content-type": type, "accept-ranges": "bytes", "content-length": String(buf.length), "cache-control": "no-store" };
+    if (status === 206 || buf.length < size) {
+      status = 206;
+      headers["content-range"] = `bytes ${start}-${end}/${size}`;
+    }
+    return new Response(buf, { status, headers });
+  } finally {
+    await fh.close();
+  }
+}
 // Polls the file's modified time and reloads the page when it changes.
 const mtimeScript = (file: string) => `<script>(function(){var last=null;async function tick(){try{var r=await fetch("relay://preview/mtime?f="+encodeURIComponent(${jsStr(file)}),{cache:"no-store"});var t=await r.text();if(last!==null&&t!==last){location.reload();return;}last=t;}catch(e){}setTimeout(tick,1000);}tick();})();</script>`;
 // A string literal that is safe inside an inline <script>: "<" is escaped so the value cannot close the tag.
@@ -95,6 +132,14 @@ export async function previewResponse(u: URL, req?: Request): Promise<Response> 
       body{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:48px 24px 24px;box-sizing:border-box}
       img{max-width:100%;max-height:calc(100vh - 80px);background:#fff}</style></head>
 <body><div class="meta">${esc(file)}</div><img src="relay://preview/file?f=${encodeURIComponent(file)}" alt="${esc(path.basename(file))}">${mtimeScript(file)}</body></html>`);
+  }
+  const vid = videoType(file);
+  if (vid && u.pathname === "/file") return videoFile(file, vid, req);
+  if (vid) {
+    return html(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(path.basename(file))}</title><style>${css}
+      body{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:48px 24px 24px;box-sizing:border-box}
+      video{max-width:100%;max-height:calc(100vh - 80px);background:#000}</style></head>
+<body><div class="meta">${esc(file)}</div><video src="relay://preview/file?f=${encodeURIComponent(file)}" controls autoplay playsinline></video></body></html>`);
   }
   if (isHtml(file)) {
     try {

@@ -1,5 +1,5 @@
 import { StepGroup, stepLabel } from "./steps";
-import { Task, View, esc, PREVIEW_ICON, previewable, requestPreview } from "../types";
+import { Task, View, esc, PREVIEW_ICON, previewable, previewUrl, requestPreview } from "../types";
 import type { Pick } from "./browser";
 import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDiagrams, requestZoom } from "../artifacts";
 import { SubCard, Sub } from "./agents-card";
@@ -159,7 +159,10 @@ function session(task: Task, conv: string): Session {
       const svg = t.closest(".diagram svg");
       if (svg) return requestZoom({ node: svg.cloneNode(true) });
       const img = t.closest<HTMLImageElement>(".artifact-img.svg img");
-      if (img) requestZoom({ src: img.src });
+      if (img) return requestZoom({ src: img.src });
+      // Inline markdown images and images attached to your own messages open full size too.
+      const pic = t.closest<HTMLImageElement>("img.md-img[src], .msg-imgs img");
+      if (pic) requestZoom({ src: pic.src, url: pic.dataset.path ? previewUrl(pic.dataset.path) : undefined });
     });
     transcript.innerHTML = `<div class="agent-empty"><b>Agent, working in ${esc(task.name)}.</b>Ask for a change, a review, or an explanation. It can read the browser tab you have open, run commands, and edit files in this project. The chip below picks Claude Code or Cursor and the model.</div>`;
     const queueEl = document.createElement("div");
@@ -240,7 +243,8 @@ function md(src: string): string {
   return out.join("");
 }
 const isRow = (l: string) => l.includes("|") && l.trim() !== "";
-const inline = (s: string) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<i>$2</i>");
+// Markdown images become a placeholder that linkFiles points at the real file once it knows the project folder.
+const inline = (s: string) => esc(s).replace(/!\[([^\]]*)\]\(\s*([^)\s]+)\s*\)/g, (_m, alt, p) => `<img class="md-img" alt="${alt}" data-p="${p}">`).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<i>$2</i>");
 // Your message as a bubble, with the time and what Claude could see as plain text underneath.
 // While Claude works on it, the footer becomes the live status instead of recolouring the whole card.
 function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?: boolean }) {
@@ -264,6 +268,8 @@ function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?:
     for (const im of images) {
       const img = document.createElement("img");
       img.src = im.url;
+      img.dataset.path = im.path;
+      img.title = "Open full size";
       row.appendChild(img);
     }
     body.appendChild(row);
@@ -367,6 +373,16 @@ function openBeside(file: string, from: Element) {
   document.dispatchEvent(new CustomEvent("relay:openfile", { detail: { file, el: host } }));
 }
 function linkFiles(root: HTMLElement, cwd: string) {
+  root.querySelectorAll<HTMLImageElement>("img.md-img[data-p]").forEach((img) => {
+    const p = img.dataset.p || "";
+    img.removeAttribute("data-p");
+    relay.fs.resolve(p, cwd).catch(() => null).then((r: any) => {
+      if (!r || r.kind !== "file") return void img.replaceWith(Object.assign(document.createElement("code"), { textContent: p }));
+      img.dataset.path = r.path;
+      img.title = r.path.replace(/^\/Users\/[^/]+/, "~");
+      img.src = `file://${encodeURI(r.path)}?t=${Date.now()}`;
+    });
+  });
   root.querySelectorAll<HTMLElement>("code").forEach((c) => {
     if (c.closest("pre")) return;
     const text = (c.textContent || "").trim();
@@ -576,7 +592,8 @@ function append(conv: string, ev: any) {
         linkFiles(el, s.task.cwd);
         hydrateDiagrams(el);
         collectDirs(block.text, s.task.cwd, s.dirs);
-        const imgs = imagePaths(block.text, s.task.cwd);
+        const inlined = new Set([...block.text.matchAll(/!\[[^\]]*\]\(\s*([^)\s]+)/g)].map((m) => m[1].replace(/^\.\//, "")));
+        const imgs = imagePaths(block.text, s.task.cwd).filter((p) => ![...inlined].some((q) => p === q || p.endsWith("/" + q)));
         if (imgs.length) showImages(el, imgs, s.shown, s.task.cwd, s.dirs);
       } else if (block.type === "tool_use" && AGENT_TOOLS.has(block.name)) {
         endGroup(s, evAt(ev));
@@ -1647,7 +1664,7 @@ export class AgentTab implements View {
         forkRow(s);
         s.card = undefined;
         endGroup(s);
-        userMsg(s, ev.text);
+        userMsg(s, ev.text, ev.images?.map((f: string) => ({ path: f, url: `file://${encodeURI(f)}` })));
         s.sent.push(ev.text);
         if (own) s.title ||= titleOf(ev.text);
       } else {
@@ -1788,6 +1805,8 @@ export class AgentTab implements View {
         chip.className = "pasted-chip";
         const img = document.createElement("img");
         img.src = im.url;
+        img.title = "Open full size";
+        img.onclick = () => requestZoom({ src: im.url, url: previewUrl(im.path) });
         const x = document.createElement("button");
         x.type = "button";
         x.title = "Remove";

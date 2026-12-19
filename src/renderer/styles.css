@@ -708,7 +708,10 @@ kbd{font-family:var(--mono);font-size:11px;color:var(--mut)}
 .pasted-chip img{display:block;height:56px;max-width:120px;object-fit:cover;border-radius:8px;border:1px solid var(--line)}
 .pasted-chip button{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:12px;line-height:1;cursor:pointer;padding:0}
 .msg-imgs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.msg-imgs img{max-height:120px;max-width:200px;border-radius:8px;border:1px solid var(--line)}
+.msg-imgs img{max-height:120px;max-width:200px;border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
+.pasted-chip img{cursor:zoom-in}
+.md-img{display:block;max-width:min(100%,480px);max-height:320px;margin:6px 0;border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
+.md-img:not([src]){display:none}
 
 /* polish */
 button,.tab,.sw-item,.nav,.pill{transition:background .12s,color .12s,border-color .12s,opacity .12s}

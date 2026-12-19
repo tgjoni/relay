@@ -276,7 +276,9 @@ export class BrowserTab implements View {
     if (document.activeElement !== this.url || this.url.value === this.lastUrl) this.url.value = shown;
     this.lastUrl = shown;
     this.applySite();
-    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !this.previewFile();
+    const pf = this.previewFile();
+    // Images and videos have no source worth editing.
+    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !pf || /\.(png|jpe?g|gif|webp|mp4|m4v|mov|webm)$/i.test(pf);
     if ((this.info?.url || "") !== this.starUrl) {
       this.starUrl = this.info?.url || "";
       if (this.bmOpen) this.closeBookmark(true);
