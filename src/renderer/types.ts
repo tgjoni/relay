@@ -44,6 +44,7 @@ export const looksLikePath = (s: string) => pathLikeness(s) !== null;
 export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}`;
 // Any view can ask the shell to open a preview tab for a file by dispatching this event on document.
 export const requestPreview = (file: string) => document.dispatchEvent(new CustomEvent("relay:preview", { detail: { file } }));
+export const TIME_ICON = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
 export const STATS_ICON = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 13V9M6 13V5M10 13V8M14 13V3"/></svg>';
 
 declare global {

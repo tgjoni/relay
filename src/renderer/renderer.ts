@@ -1,5 +1,5 @@
 import { cycleTheme, themeMode } from "./theme";
-import { Task, Kind, Node as PaneNode, Leaf, Tab, View, KIND_LABEL, ICONS, STATS_ICON, PREVIEW_ICON, FEATURES, previewable, previewUrl, looksLikePath, $, esc, uid } from "./types";
+import { Task, Kind, Node as PaneNode, Leaf, Tab, View, KIND_LABEL, ICONS, STATS_ICON, TIME_ICON, PREVIEW_ICON, FEATURES, previewable, previewUrl, looksLikePath, $, esc, uid } from "./types";
 import { tab as mkTab, leaf as mkLeaf, leaves, findLeaf, leafOfTab, splitLeaf, removeLeaf, moveTab, defaultLayout, tuckSide, parentOf } from "./layout";
 import { EditorTab } from "./views/editor";
 import { FilesTab } from "./views/files";
@@ -224,7 +224,7 @@ function renderTabs(l?: Leaf, p?: HTMLElement | null) {
         const pending = t.kind === "browser" && t.url && /^https?:\/\//.test(t.url) ? t.url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "") : "";
         const title = v ? v.title() : t.kind === "editor" ? t.file!.split("/").pop() : pending || KIND_LABEL[t.kind];
         const fav = t.kind === "browser" ? v?.icon?.() || "" : "";
-        const icon = fav ? `<img class="ico fav" src="${esc(fav)}" alt="" draggable="false">` : t.kind === "browser" && (t.url || "").startsWith("relay://stats") ? STATS_ICON : ICONS[t.kind];
+        const icon = fav ? `<img class="ico fav" src="${esc(fav)}" alt="" draggable="false">` : t.kind === "browser" && (t.url || "").startsWith("relay://stats") ? STATS_ICON : t.kind === "browser" && (t.url || "").startsWith("relay://time") ? TIME_ICON : ICONS[t.kind];
         const cs = t.kind === "agent" && activeId ? convStatus(t.conv || activeId) : "idle";
         const dot = cs !== "idle" ? `<span class="tdot ${cs}"></span>` : "";
         const sound = t.kind === "browser" && activeId && isAudible(`${activeId}:${t.id}`) ? SOUND_ICON : "";
@@ -1108,6 +1108,7 @@ function renderFinder() {
     { label: "New terminal", icon: ICONS.terminal, score: fuzzy(q, "new terminal") * 0.9, run: () => addTab(targetLeaf(), mkTab("terminal")) },
     { label: "New browser tab", icon: ICONS.browser, score: fuzzy(q, "new browser tab") * 0.9, run: () => addTab(targetLeaf(), mkTab("browser", { url: "relay://start" })) },
     ...(FEATURES.stats ? [{ label: "Machine stats", sub: "CPU, memory, GPU, network", icon: STATS_ICON, score: fuzzy(q, "machine stats cpu memory gpu") * 0.9, run: () => addTab(targetLeaf(), mkTab("browser", { url: "relay://stats" })) }] : []),
+    { label: "Time", sub: "Hours per project this week", icon: TIME_ICON, score: fuzzy(q, "time tracking hours week projects spent") * 0.9, run: () => openUrlTab("relay://time") },
     { label: "Agent", sub: "Claude Code or Cursor in this pane", icon: ICONS.agent, score: fuzzy(q, "agent claude cursor") * 0.9, run: () => addTab(targetLeaf(), agentTab()) },
     { label: "Split right", icon: ICONS.editor, score: fuzzy(q, "split right") * 0.8, run: () => split("row") },
     { label: "Split down", icon: ICONS.editor, score: fuzzy(q, "split down") * 0.8, run: () => split("col") },
@@ -1778,6 +1779,26 @@ setInterval(async () => {
   $("stMem").textContent = `${Math.round(s.rss / 1048576)} MB`;
   renderProjects();
 }, 3000);
+
+// ---------- time today, the chip at the foot of the rail ----------
+async function renderTimeChip() {
+  const t = await relay.time.today();
+  if (!t) return;
+  const m = Math.round(t.total / 60000);
+  $("timeToday").textContent = m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+  // The bar spans 08:00 to 20:00, stretched to cover anything earlier or later.
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+  const H = 3600000;
+  let lo = 8, hi = 20;
+  for (const g of t.segs as { s: number; e: number; c: number }[]) { lo = Math.min(lo, Math.floor((g.s - d0.getTime()) / H)); hi = Math.max(hi, Math.ceil((g.e - d0.getTime()) / H)); }
+  const span = (hi - lo) * H, x0 = d0.getTime() + lo * H;
+  $("timeBar").innerHTML = (t.segs as { s: number; e: number; c: number }[])
+    .map((g) => `<i style="left:${((g.s - x0) / span) * 100}%;width:${Math.max(0.6, ((g.e - g.s) / span) * 100)}%;background:var(--t${g.c < 8 ? g.c : "x"})"></i>`)
+    .join("");
+}
+$("timeChip").onclick = () => layout && openUrlTab("relay://time");
+renderTimeChip();
+setInterval(renderTimeChip, 30000);
 
 // ---------- boot ----------
 (async () => {

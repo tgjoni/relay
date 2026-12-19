@@ -12,6 +12,8 @@ import { previewResponse, previewable } from "./preview";
 import { startToolServer, TOOL_DEFS, Target } from "./browser-tools";
 import { sendToTv, listTvs, forgetTv, addTvByIp } from "./tv";
 import { buildHandoff } from "./handoff";
+import { createTimeTracker } from "./timetrack";
+import { timePage } from "./time-page";
 import { initLogins, loadLogins, importCsv, loginsFor, loginById, sameSite, fillScript, autofillScript, count as loginCount, encrypted as loginsEncrypted } from "./logins";
 
 // providers: which agent a conversation belongs to, when it is not Claude Code. Keyed like sessions, with the project id for the first conversation.
@@ -73,7 +75,22 @@ function stopAgent(conv: string) {
   a.child.kill();
 }
 
+// Time tracking starts once the app is ready (powerMonitor needs it). Agent status changes feed it from send().
+let timeTracker: ReturnType<typeof createTimeTracker> | null = null;
+const timeToken = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+// Home is not a project anyone works on, so it is not tracked.
+const timeTracked = (taskId: string) => { const t = state.tasks.find((x) => x.id === taskId); return !!t && t.cwd !== os.homedir(); };
+// Colors follow the project, by its place among tracked projects in the rail, so they never repaint by rank.
+function timeProjects() {
+  const out: Record<string, { name: string; color: number }> = {};
+  state.tasks.filter((t) => timeTracked(t.id)).forEach((t, i) => (out[t.id] = { name: t.name, color: i }));
+  return out;
+}
 function send(channel: string, payload: unknown) {
+  if (channel === "agent:status") {
+    const p = payload as { taskId: string; conv: string; status: string };
+    timeTracker?.agentStatus(p.taskId, p.conv, p.status);
+  }
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 function id() {
@@ -143,6 +160,18 @@ function registerProtocol() {
       return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
     }
     if (u.host === "stats") return html(statsPage);
+    if (u.host === "time") {
+      if (u.pathname === "/" || u.pathname === "") return html(timePage(timeToken));
+      const json = (d: unknown) => new Response(JSON.stringify(d), { headers: { "content-type": "application/json" } });
+      if (!timeTracker || u.searchParams.get("t") !== timeToken) return new Response("Forbidden", { status: 403 });
+      if (u.pathname === "/api/range") {
+        const from = Number(u.searchParams.get("from")), to = Number(u.searchParams.get("to"));
+        if (!(to > from) || to - from > 40 * 86400000) return new Response("Bad range", { status: 400 });
+        return json({ segs: timeTracker.readRange(from, to), projects: timeProjects(), settings: timeTracker.settings() });
+      }
+      if (u.pathname === "/api/settings" && req.method === "POST") return json(timeTracker.setSettings(await req.json().catch(() => ({}))));
+      return new Response("Not found", { status: 404 });
+    }
     if (u.host === "start" || u.host === "newtab") return startPage.handle(req, u, __dirname);
     if (u.host === "preview") return previewResponse(u, req);
     return new Response("Not found", { status: 404 });
@@ -1095,6 +1124,7 @@ for (const a of process.argv.slice(1)) if (isOpenableUrl(a)) pendingUrls.push(a)
 ipcMain.handle("tasks:select", (_e, taskId: string | null) => {
   state.activeTaskId = taskId || undefined;
   saveState();
+  timeTracker?.tick();
 });
 ipcMain.handle("dialog:pickFolder", async () => {
   if (!win) return null;
@@ -2326,8 +2356,18 @@ app.whenReady().then(async () => {
   adblock.start(session.defaultSession);
   registerProtocol();
   createWindow();
+  timeTracker = createTimeTracker({ stateDir, win: () => win, activeTask: () => state.activeTaskId || null, tracked: timeTracked });
+  if (win) timeTracker.bindWindow(win);
 });
+ipcMain.handle("time:today", () => {
+  if (!timeTracker) return null;
+  const t = timeTracker.today();
+  const colors = timeProjects();
+  return { total: t.total, segs: t.segs.filter((g) => g.k === "you").map((g) => ({ s: g.s, e: g.e, c: colors[g.p]?.color ?? 8 })) };
+});
+app.on("will-quit", () => timeTracker?.stop());
 app.on("window-all-closed", () => {
+  timeTracker?.stop();
   for (const p of ptys.values()) p.kill();
   for (const conv of [...agents.keys()]) stopAgent(conv);
   app.quit();

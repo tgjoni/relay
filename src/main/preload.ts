@@ -92,6 +92,7 @@ contextBridge.exposeInMainWorld("relay", {
     branches: (cwd: string) => ipcRenderer.invoke("git:branches", cwd),
     switch: (cwd: string, name: string, create?: boolean) => ipcRenderer.invoke("git:switch", { cwd, name, create }),
   },
+  time: { today: () => ipcRenderer.invoke("time:today") },
   sys: { stats: () => ipcRenderer.invoke("sys:stats"), windowButtons: (visible: boolean) => ipcRenderer.invoke("sys:windowButtons", visible), cursorY: () => ipcRenderer.invoke("sys:cursorY"), cursor: () => ipcRenderer.invoke("sys:cursor"), onFullscreen: on("sys:fullscreen") },
   shell: { onReload: on("shell:reload"), onOpenUrl: on("shell:openUrl"), ready: () => ipcRenderer.invoke("shell:ready") },
 });
