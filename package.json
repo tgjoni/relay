@@ -32,7 +32,7 @@
     "electronmon": "^2.0.3",
     "esbuild": "^0.28.2",
     "mermaid": "^11.17.2",
-    "typescript": "~5.7"
+    "typescript": "~7.1"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
