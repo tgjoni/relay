@@ -6,9 +6,10 @@ import { marked } from "marked";
 import { isDesign, canvasPage } from "./canvas";
 import { saveDesign } from "./canvas-save";
 
-export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "mp4", "m4v", "mov", "webm"];
+export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "pdf", "mp4", "m4v", "mov", "webm"];
 export const previewable = (file: string) => isDesign(file) || PREVIEW_EXTS.includes(file.split(".").pop()?.toLowerCase() || "");
-export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}`;
+// PDFs open fit to width with the thumbnail sidebar closed, which suits a pane beside the chat.
+export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}${/\.pdf$/i.test(file) ? "#navpanes=0&view=FitH" : ""}`;
 
 const IMAGE_TYPES: Record<string, string> = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 const imageType = (file: string) => IMAGE_TYPES[file.split(".").pop()?.toLowerCase() || ""];
@@ -133,13 +134,26 @@ export async function previewResponse(u: URL, req?: Request): Promise<Response> 
       img{max-width:100%;max-height:calc(100vh - 80px);background:#fff}</style></head>
 <body><div class="meta">${esc(file)}</div><img src="relay://preview/file?f=${encodeURIComponent(file)}" alt="${esc(path.basename(file))}">${mtimeScript(file)}</body></html>`);
   }
+  // A PDF is served as itself, so Chromium's viewer fills the tab with its own toolbar, zoom and search.
+  if (/\.pdf$/i.test(file)) {
+    try {
+      return new Response(await fs.readFile(file), { headers: { "content-type": "application/pdf", "cache-control": "no-store" } });
+    } catch {
+      return html(`<!doctype html><style>${css}</style><main class="missing">${esc(file)} does not exist</main>`, 404);
+    }
+  }
   const vid = videoType(file);
   if (vid && u.pathname === "/file") return videoFile(file, vid, req);
   if (vid) {
+    // A dark stage edge to edge, like a player: the video fits the tab and the path stays out of the way.
     return html(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(path.basename(file))}</title><style>${css}
-      body{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:48px 24px 24px;box-sizing:border-box}
-      video{max-width:100%;max-height:calc(100vh - 80px);background:#000}</style></head>
-<body><div class="meta">${esc(file)}</div><video src="relay://preview/file?f=${encodeURIComponent(file)}" controls autoplay playsinline></video></body></html>`);
+      :root{--stage:#000000;--stage-ink:#8B9099}
+      html,body{background:var(--stage);height:100%}
+      body{margin:0;padding:0;display:flex;align-items:center;justify-content:center;overflow:hidden}
+      video{width:100%;height:100%;object-fit:contain;background:var(--stage);outline:none}
+      .name{position:fixed;top:10px;left:14px;font-family:var(--mono);font-size:11px;color:var(--stage-ink);opacity:0;transition:opacity .2s;pointer-events:none}
+      body:hover .name{opacity:1}</style></head>
+<body><div class="name">${esc(file)}</div><video src="relay://preview/file?f=${encodeURIComponent(file)}" controls autoplay playsinline></video>${mtimeScript(file)}</body></html>`);
   }
   if (isHtml(file)) {
     try {

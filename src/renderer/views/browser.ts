@@ -278,7 +278,7 @@ export class BrowserTab implements View {
     this.applySite();
     const pf = this.previewFile();
     // Images and videos have no source worth editing.
-    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !pf || /\.(png|jpe?g|gif|webp|mp4|m4v|mov|webm)$/i.test(pf);
+    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !pf || /\.(png|jpe?g|gif|webp|pdf|mp4|m4v|mov|webm)$/i.test(pf);
     if ((this.info?.url || "") !== this.starUrl) {
       this.starUrl = this.info?.url || "";
       if (this.bmOpen) this.closeBookmark(true);

@@ -847,6 +847,8 @@ button,.tab,.sw-item,.nav,.pill{transition:background .12s,color .12s,border-col
 /* file paths in Claude's replies that exist on disk */
 .msg.assistant code.flink{cursor:pointer;color:var(--acc);text-decoration:underline;text-decoration-color:var(--acc-line);text-underline-offset:3px}
 .msg.assistant code.flink:hover{background:var(--acc-soft);text-decoration-color:var(--acc)}
+.msg.assistant span.flink{cursor:pointer;color:var(--acc);text-decoration:underline;text-decoration-color:var(--acc-line);text-underline-offset:3px}
+.msg.assistant span.flink:hover{text-decoration-color:var(--acc)}
 .diffcard summary .df-open{order:10;font:11.5px var(--sans);color:var(--mut);padding:1px 8px;border-radius:6px;border:1px solid var(--line)}
 .diffcard summary .df-open:hover{color:var(--acc);border-color:var(--acc-line);background:var(--acc-soft)}
 
