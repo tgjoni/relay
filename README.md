@@ -3,7 +3,16 @@
 [![CI](https://github.com/tgjoni/relay/actions/workflows/ci.yml/badge.svg)](https://github.com/tgjoni/relay/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/tgjoni/relay/actions/workflows/codeql.yml/badge.svg)](https://github.com/tgjoni/relay/actions/workflows/codeql.yml)
 
-A macOS desktop app that puts a Chromium browser, a Claude Code agent and a terminal in one window. The agent can see and drive the browser tab next to it, so it can check the page it is building, fill in a form or read a dashboard you are signed in to.
+**An Agentic Development Environment (ADE) for macOS.**
+
+IDEs were built for writing code by hand. Relay is built for the job that replaced it: directing agents that write the code, and judging what they ship. A Chromium browser, Claude Code agents and a terminal share one window, and the agents can see and drive the browser tab next to them, so they check the page they are building instead of asking you to.
+
+- **Run many agents at once.** Every project is a folder, optionally on its own git worktree and branch, with its own agents. Start several and let them work side by side.
+- **See progress at a glance.** A dot on each project shows whether its agent is working (blue) or waiting for you (amber). Subagents show up as live cards with what each one is doing right now.
+- **Step in only when judgment is needed.** Amber means your turn. Everything else keeps running.
+- **Share and branch context.** Fork a conversation from any reply into a new agent, on any model, without touching the original.
+- **Review outcomes, not diffs.** The agent tests its work in a real, signed in browser. Inspect any element to point at what is wrong. Designs land on an editable canvas.
+- **Watch the budget.** Context, tokens, cost and plan limits per session in the top bar, and time tracked per project.
 
 Electron and TypeScript, no UI framework.
 

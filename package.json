@@ -1,7 +1,7 @@
 {
   "name": "relay",
   "version": "0.1.0",
-  "description": "Relay: browser, editor, terminal and coding agents in one native window",
+  "description": "Relay: an Agentic Development Environment. Run, watch and steer coding agents next to a real browser and terminal, in one native window",
   "main": "dist/main.js",
   "private": true,
   "license": "MIT",
