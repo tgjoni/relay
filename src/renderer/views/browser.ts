@@ -691,6 +691,10 @@ export class BrowserTab implements View {
   icon() {
     return /^data:image\//.test(this.info?.favicon || "") ? this.info!.favicon! : "";
   }
+  // The page's current address, or "" until it has one.
+  address() {
+    return this.info?.url || "";
+  }
   title() {
     const u = this.info?.url || this.initialUrl;
     if (u.startsWith("relay://stats")) return "Machine stats";

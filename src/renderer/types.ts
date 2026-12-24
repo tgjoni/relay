@@ -1,6 +1,7 @@
 export type Task = { id: string; name: string; cwd: string; url: string; sessionId?: string; createdAt: number };
 export type Kind = "browser" | "editor" | "terminal" | "agent" | "files";
-export type Tab = { id: string; kind: Kind; file?: string; url?: string; conv?: string };
+// name and at: the tab's last title and address, so it can be told apart before its page or conversation loads.
+export type Tab = { id: string; kind: Kind; file?: string; url?: string; conv?: string; name?: string; at?: string };
 // tucked: the pane is folded into a thin strip on its edge of a side by side split.
 export type Leaf = { t: "leaf"; id: string; tabs: Tab[]; active: string | null; tucked?: boolean };
 export type Split = { t: "split"; dir: "row" | "col"; ratio: number; a: Node; b: Node };
@@ -12,6 +13,7 @@ export interface View {
   focus(): void;
   title(): string;
   icon?(): string;
+  address?(): string;
   onShow?(): void;
   onHide?(): void;
   dispose(): void;

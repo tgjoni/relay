@@ -354,7 +354,7 @@ function loadFavicon(wc: Electron.WebContents, u: string): Promise<string> {
       }
     })();
     faviconCache.set(u, p);
-    p.then((d) => { if (!d) setTimeout(() => faviconCache.delete(u), 60_000); });
+    p.then((d) => { if (!d) setTimeout(() => faviconCache.delete(u), 5_000); });
     if (faviconCache.size > 500) faviconCache.delete(faviconCache.keys().next().value!);
   }
   return p;
@@ -385,11 +385,22 @@ function makeTab(slot: Slot, url: string): Tab {
     iconUrl = "";
     if (tab.favicon) { tab.favicon = ""; push(); }
   });
+  // Tries the declared icons, then /favicon.ico, then all of them once more: a request that fails while the app
+  // is starting would otherwise leave the tab without its icon for good.
   wc.on("page-favicon-updated", async (_e: any, icons: string[]) => {
-    for (const u of icons || []) {
-      await setIcon(u);
-      if (iconUrl !== u) return;
-      if (tab.favicon) return;
+    const list = [...(icons || [])];
+    try {
+      const o = new URL(wc.getURL());
+      if (/^https?:$/.test(o.protocol)) list.push(`${o.origin}/favicon.ico`);
+    } catch {}
+    for (let round = 0; round < 2; round++) {
+      for (const u of list) {
+        await setIcon(u);
+        if (iconUrl !== u || wc.isDestroyed() || tab.favicon) return;
+      }
+      const last = iconUrl;
+      await new Promise((r) => setTimeout(r, 6_000));
+      if (iconUrl !== last || wc.isDestroyed() || tab.favicon) return;
     }
   });
   wc.on("did-stop-loading", () => {
@@ -452,7 +463,7 @@ function makeTab(slot: Slot, url: string): Tab {
     if (!(process.platform === "darwin" ? input.meta : input.control)) return;
     const key = input.code === "BracketLeft" ? "[" : input.code === "BracketRight" ? "]" : input.key.length === 1 ? input.key.toLowerCase() : input.key;
     const plain = !input.shift && SHELL_KEYS.has(key);
-    const shifted = input.shift && (key === "c" || key === "n" || key === "d" || key === "b" || key === "f" || key === "[" || key === "]");
+    const shifted = input.shift && (key === "a" || key === "c" || key === "n" || key === "d" || key === "b" || key === "f" || key === "[" || key === "]");
     if (!plain && !shifted) return;
     e.preventDefault();
     if (key !== "r" && key !== "b" && key !== "\\" && !(input.shift && (key === "c" || key === "f"))) win?.webContents.focus();
