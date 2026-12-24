@@ -202,37 +202,143 @@ function paneEl(l: Leaf): HTMLElement {
     dropTab(id, l.id, index);
   });
   renderTabs(l, p);
+  // Also runs once the pane is first laid out, when the strip has its real width.
+  const strip = p.querySelector<HTMLElement>(".tabs")!;
+  new ResizeObserver(() => revealTab(strip)).observe(strip);
   showActive(l, p);
   return p;
 }
 function paneNode(leafId: string) {
   return panesEl.querySelector<HTMLElement>(`.pane[data-leaf="${leafId}"]`);
 }
+// ---------- tab names and icons ----------
+// Site icons by host, shrunk to 32px, so tabs that have not loaded since Relay opened still show theirs.
+const ICON_KEY = "relay.siteIcons";
+const ICON_MAX = 150;
+let siteIcons: Record<string, string> = {};
+try {
+  siteIcons = JSON.parse(localStorage.getItem(ICON_KEY) || "{}") || {};
+} catch {}
+const iconSeen = new Map<string, string>();
+const webHost = (u: string) => {
+  try {
+    const x = new URL(u);
+    return /^https?:$/.test(x.protocol) ? x.host.replace(/^www\./, "") : "";
+  } catch {
+    return "";
+  }
+};
+function rememberIcon(host: string, src: string) {
+  if (!host || !src || iconSeen.get(host) === src) return;
+  iconSeen.set(host, src);
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 32;
+    c.getContext("2d")!.drawImage(img, 0, 0, 32, 32);
+    delete siteIcons[host];
+    siteIcons[host] = c.toDataURL("image/png");
+    for (const k of Object.keys(siteIcons).slice(0, -ICON_MAX)) delete siteIcons[k];
+    try {
+      localStorage.setItem(ICON_KEY, JSON.stringify(siteIcons));
+    } catch {}
+  };
+  img.src = src;
+}
+let tabSaveTimer: ReturnType<typeof setTimeout> | undefined;
+// Keeps the last title and address on the tab itself, saved with the layout.
+function noteTab(t: Tab) {
+  const v = views.get(t.id);
+  if (!v) return;
+  const at = v.address?.() || t.at;
+  // Until a page reports its address, its view only knows where the tab was first opened.
+  const name = t.kind === "browser" && !v.address?.() ? t.name : v.title();
+  if (t.kind === "browser") rememberIcon(webHost(at || ""), v.icon?.() || "");
+  if (name === t.name && at === t.at) return;
+  t.name = name;
+  t.at = at;
+  // Skipped if the project changed meanwhile: switching saves its own layout, and this one belongs to the old project.
+  const [forId, forLayout] = [activeId, layout];
+  clearTimeout(tabSaveTimer);
+  tabSaveTimer = setTimeout(() => activeId === forId && layout === forLayout && saveLayout(), 800);
+}
+const tabAddress = (t: Tab) => views.get(t.id)?.address?.() || t.at || t.url || "";
+function tabName(t: Tab): string {
+  const v = views.get(t.id);
+  if (v && (t.kind !== "browser" || v.address?.())) return v.title();
+  if (t.name) return t.name;
+  if (t.kind === "editor") return t.file!.split("/").pop()!;
+  const web = t.kind === "browser" && /^https?:\/\//.test(t.url || "") ? t.url!.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "") : "";
+  return web || v?.title() || KIND_LABEL[t.kind];
+}
+function tabIcon(t: Tab): string {
+  if (t.kind !== "browser") return ICONS[t.kind];
+  const u = tabAddress(t);
+  if (u.startsWith("relay://stats")) return STATS_ICON;
+  if (u.startsWith("relay://time")) return TIME_ICON;
+  if (u.startsWith("relay://preview")) return PREVIEW_ICON;
+  const fav = views.get(t.id)?.icon?.() || siteIcons[webHost(u)] || "";
+  return fav ? `<img class="ico fav" src="${esc(fav)}" alt="" draggable="false">` : ICONS.browser;
+}
+function tabDot(t: Tab): string {
+  const cs = t.kind === "agent" && activeId ? convStatus(t.conv || activeId) : "idle";
+  return cs !== "idle" ? `<span class="tdot ${cs}"></span>` : "";
+}
+// Shows the tab list button only when the tabs do not all fit, and fades the edge that hides some.
+function fitTabs(strip: HTMLElement) {
+  const sc = strip.querySelector<HTMLElement>(".tab-scroll");
+  if (!sc) return;
+  strip.classList.toggle("over", sc.scrollWidth > sc.clientWidth + 1);
+  sc.classList.toggle("more-l", sc.scrollLeft > 1);
+  sc.classList.toggle("more-r", sc.scrollLeft + sc.clientWidth < sc.scrollWidth - 1);
+}
+function revealTab(strip: HTMLElement) {
+  fitTabs(strip);
+  strip.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  fitTabs(strip);
+}
 function renderTabs(l?: Leaf, p?: HTMLElement | null) {
   if (!l) return;
   p = p || paneNode(l.id);
   if (!p) return refreshStrips();
-  const strip = p.querySelector(".tabs")!;
+  const strip = p.querySelector<HTMLElement>(".tabs")!;
   const sib = layout ? parentOf(layout, l.id) : undefined;
   const sibFolded = !!sib && [sib.a, sib.b].some((x) => x.t === "leaf" && x.id !== l.id && x.tucked);
   const side = !focusPage && layout && !sibFolded ? tuckSide(layout, l.id) : null;
+  // Titles and status change often, so a redraw keeps the scroll position unless the active tab or the tabs changed.
+  const oldScroll = strip.querySelector<HTMLElement>(".tab-scroll")?.scrollLeft || 0;
+  const shape = `${l.active} ${l.tabs.map((t) => t.id).join(" ")}`;
+  const moved = strip.dataset.shape !== shape;
+  strip.dataset.shape = shape;
   strip.innerHTML =
+    `<div class="tab-scroll">` +
     l.tabs
       .map((t) => {
-        const v = views.get(t.id);
-        // A tab opened in the background has no view until it is shown, so name it by its address meanwhile.
-        const pending = t.kind === "browser" && t.url && /^https?:\/\//.test(t.url) ? t.url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "") : "";
-        const title = v ? v.title() : t.kind === "editor" ? t.file!.split("/").pop() : pending || KIND_LABEL[t.kind];
-        const fav = t.kind === "browser" ? v?.icon?.() || "" : "";
-        const icon = fav ? `<img class="ico fav" src="${esc(fav)}" alt="" draggable="false">` : t.kind === "browser" && (t.url || "").startsWith("relay://stats") ? STATS_ICON : t.kind === "browser" && (t.url || "").startsWith("relay://time") ? TIME_ICON : ICONS[t.kind];
-        const cs = t.kind === "agent" && activeId ? convStatus(t.conv || activeId) : "idle";
-        const dot = cs !== "idle" ? `<span class="tdot ${cs}"></span>` : "";
+        noteTab(t);
+        const title = tabName(t);
         const sound = t.kind === "browser" && activeId && isAudible(`${activeId}:${t.id}`) ? SOUND_ICON : "";
-        return `<button class="tab${t.id === l.active ? " on" : ""}" data-tab="${t.id}" title="${esc(title || "")}${sound ? " (playing sound)" : ""}">${icon}<span class="tl">${esc(title || "")}</span>${sound}${dot}<span class="tx" role="button" title="Close tab (cmd W)">×</span></button>`;
+        const where = t.kind === "browser" ? webHost(tabAddress(t)) : "";
+        return `<button class="tab${t.id === l.active ? " on" : ""}" data-tab="${t.id}" title="${esc(title)}${where && where !== title ? `\n${esc(where)}` : ""}${sound ? " (playing sound)" : ""}">${tabIcon(t)}<span class="tl">${esc(title)}</span>${sound}${tabDot(t)}<span class="tx" role="button" title="Close tab (cmd W)">×</span></button>`;
       })
       .join("") +
-    `<button class="tab add" data-add="1" title="New tab">+</button>` +
+    `</div><button class="tab add" data-add="1" title="New tab">+</button>` +
+    `<button class="tab-all" title="Search tabs (cmd shift A)">${l.tabs.length}<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg></button>` +
     (side ? `<button class="pane-tuck" title="Fold this pane into the ${side} edge (cmd \\)">${side === "left" ? TUCK_LEFT_ICON : TUCK_RIGHT_ICON}</button>` : "");
+  const sc = strip.querySelector<HTMLElement>(".tab-scroll")!;
+  sc.scrollLeft = oldScroll;
+  sc.onscroll = () => fitTabs(strip);
+  // A plain mouse wheel moves the strip sideways; trackpads already scroll it that way.
+  sc.onwheel = (e) => {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    e.preventDefault();
+    sc.scrollLeft += e.deltaY;
+  };
+  if (moved) revealTab(strip);
+  else fitTabs(strip);
+  strip.querySelector<HTMLElement>(".tab-all")!.onclick = (e) => {
+    e.stopPropagation();
+    openTabList(l.id);
+  };
   const tuckBtn = strip.querySelector<HTMLElement>(".pane-tuck");
   if (tuckBtn) tuckBtn.onclick = (e) => (e.stopPropagation(), setTucked(l.id, true));
   strip.querySelectorAll<HTMLElement>(".tab[data-tab]").forEach((el) => {
@@ -376,7 +482,7 @@ function sideStrip(ls: Leaf[], side: "left" | "right", mode: "tuck" | "focus"): 
     const tabs = ls.flatMap((l) => l.tabs.map((t) => ({ l, t })));
     const status = (t: Tab) => (t.kind === "agent" && activeId ? convStatus(t.conv || activeId) : "idle");
     const first = ls[0].tabs.find((t) => t.id === ls[0].active) || ls[0].tabs[0];
-    const name = first ? views.get(first.id)?.title() || KIND_LABEL[first.kind] : "";
+    const name = first ? tabName(first) : "";
     const st = tabs.map(({ t }) => status(t));
     const note = st.includes("needs-you") ? " · your turn" : st.includes("running") ? " · working" : "";
     const open = mode === "focus" ? UNFOCUS_ICON : side === "right" ? CHEV_LEFT_ICON : CHEV_RIGHT_ICON;
@@ -385,11 +491,9 @@ function sideStrip(ls: Leaf[], side: "left" | "right", mode: "tuck" | "focus"): 
       `<button class="ss-open" title="${openTitle}">${open}</button><span class="ss-sep"></span>` +
       tabs
         .map(({ l, t }) => {
-          const v = views.get(t.id);
-          const fav = t.kind === "browser" ? v?.icon?.() || "" : "";
-          const icon = fav ? `<img class="ico fav" src="${esc(fav)}" alt="" draggable="false">` : ICONS[t.kind];
+          const icon = tabIcon(t);
           const s = status(t);
-          const title = v?.title() || KIND_LABEL[t.kind];
+          const title = tabName(t);
           return `<button class="ss-tab${t.id === l.active ? " on" : ""}" data-leaf="${l.id}" data-tab="${t.id}" title="${esc(title)}">${icon}${s !== "idle" ? `<span class="tdot ${s}"></span>` : ""}</button>`;
         })
         .join("") +
@@ -531,6 +635,84 @@ menu.querySelectorAll<HTMLButtonElement>("button[data-kind]").forEach((b) => {
   };
 });
 
+// ---------- tab list: every tab of one pane by full name, with a filter ----------
+const tabList = document.createElement("div");
+tabList.className = "menu tab-list";
+tabList.hidden = true;
+document.body.appendChild(tabList);
+let tabListLeaf = "";
+let tabSel = 0;
+let tabRows: Tab[] = [];
+function openTabList(leafId: string) {
+  const l = layout && findLeaf(layout, leafId);
+  const strip = paneNode(leafId)?.querySelector<HTMLElement>(".tabs");
+  if (!l || !l.tabs.length || !strip) return;
+  if (!tabList.hidden) return closeTabList();
+  tabListLeaf = leafId;
+  tabList.innerHTML = `<input class="bm-filter" placeholder="Search tabs" spellcheck="false" autocomplete="off"><div class="tab-rows"></div>`;
+  const input = tabList.querySelector("input")!;
+  input.oninput = () => ((tabSel = 0), drawTabList());
+  input.onkeydown = (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (tabRows.length) tabSel = (tabSel + (e.key === "ArrowUp" ? -1 : 1) + tabRows.length) % tabRows.length;
+      drawTabList();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (tabRows[tabSel]) pickTab(tabRows[tabSel].id);
+    }
+  };
+  tabSel = Math.max(0, l.tabs.findIndex((t) => t.id === l.active));
+  tabList.hidden = false;
+  drawTabList();
+  const btn = strip.querySelector<HTMLElement>(".tab-all")!;
+  const r = (btn.offsetWidth ? btn : strip).getBoundingClientRect();
+  tabList.style.top = `${r.bottom + 4}px`;
+  tabList.style.left = `${Math.max(8, Math.min(r.right - tabList.offsetWidth, window.innerWidth - tabList.offsetWidth - 8))}px`;
+  setOverlay(true);
+  input.focus();
+}
+function closeTabList() {
+  if (tabList.hidden) return;
+  tabList.hidden = true;
+  setOverlay(false);
+}
+function pickTab(tabId: string) {
+  closeTabList();
+  activateTab(tabListLeaf, tabId);
+}
+function drawTabList() {
+  const l = layout && findLeaf(layout, tabListLeaf);
+  if (!l || !l.tabs.length) return closeTabList();
+  const words = tabList.querySelector("input")!.value.toLowerCase().split(/\s+/).filter(Boolean);
+  tabRows = l.tabs.filter((t) => {
+    const hay = `${tabName(t)} ${tabAddress(t)} ${KIND_LABEL[t.kind]}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+  tabSel = Math.min(tabSel, Math.max(0, tabRows.length - 1));
+  const box = tabList.querySelector<HTMLElement>(".tab-rows")!;
+  box.innerHTML = tabRows.length
+    ? tabRows
+        .map((t, i) => {
+          const name = tabName(t);
+          const sub = t.kind === "browser" ? webHost(tabAddress(t)) : t.kind === "editor" ? t.file! : "";
+          return `<button type="button" class="tab-row${i === tabSel ? " sel" : ""}${t.id === l.active ? " cur" : ""}" data-id="${t.id}" tabindex="-1">${tabIcon(t)}<span class="tr-t"><span>${esc(name)}</span>${sub && sub !== name ? `<small>${esc(sub)}</small>` : ""}</span>${tabDot(t)}<span class="tr-x" role="button" title="Close tab">×</span></button>`;
+        })
+        .join("")
+    : `<div class="bm-head">No tabs match</div>`;
+  box.querySelectorAll<HTMLElement>(".tab-row").forEach((b) => {
+    // Keeps the keyboard in the filter.
+    b.onmousedown = (e) => e.preventDefault();
+    b.onclick = (e) => {
+      if (!(e.target as HTMLElement).classList.contains("tr-x")) return pickTab(b.dataset.id!);
+      e.stopPropagation();
+      closeTab(b.dataset.id!);
+      drawTabList();
+    };
+  });
+  box.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
+}
+
 // ---------- projects ----------
 function renderProjects() {
   // The usage pill follows the current project. Deferred so it never runs before its code has loaded.
@@ -671,6 +853,7 @@ async function selectTask(id: string | null, focus = false) {
   await relay.tasks.select(id);
   const task = current();
   layout = task ? loadLayout(task) : null;
+  clearTimeout(tabSaveTimer);
   focusedLeaf = null;
   render();
   renderProjects();
@@ -867,6 +1050,7 @@ const SHORTCUTS: { title: string; items: Shortcut[] }[] = [
   { title: "Tabs and panes", items: [
     { keys: ["⌘", "T"], what: "New browser tab" },
     { keys: ["⌘", "W"], what: "Close tab" },
+    { keys: ["⌘", "⇧", "A"], what: "Search the tabs of this pane" },
     { keys: ["⌘", "]"], what: "Next tab" },
     { keys: ["⌘", "["], what: "Previous tab" },
     { keys: ["⌘", "⇧", "]"], what: "Next pane" },
@@ -1672,6 +1856,7 @@ window.addEventListener("keydown", (e) => {
     closeSwitcher();
     closeBranchMenu();
     closePopMenu();
+    closeTabList();
     closeKeys();
     return;
   }
@@ -1689,6 +1874,7 @@ window.addEventListener("keydown", (e) => {
   else if ((k === "B" || k === "b") && e.shiftKey) (e.preventDefault(), toggleTopAutoHide());
   else if ((k === "F" || k === "f") && e.shiftKey) (e.preventDefault(), toggleFocusPage());
   else if (k === "\\" && !e.shiftKey) (e.preventDefault(), toggleTuck());
+  else if ((k === "A" || k === "a") && e.shiftKey) (e.preventDefault(), focusedLeaf && openTabList(focusedLeaf));
   else if (k === "k" && !e.shiftKey) (e.preventDefault(), openFinder());
   else if (k === "o" || (k === "n" && e.shiftKey)) (e.preventDefault(), openNewTask());
   else if (k === "s") (e.preventDefault(), (fv as EditorTab)?.save?.());
@@ -1737,6 +1923,7 @@ document.addEventListener("mousedown", (e) => {
   if (!menu.hidden && !menu.contains(t)) closeAddMenu();
   if (!branchMenu.hidden && !branchMenu.contains(t) && !branchAnchor?.contains(t)) closeBranchMenu();
   if (!popMenu.hidden && !popMenu.contains(t) && !t.closest(".cplus")) closePopMenu();
+  if (!tabList.hidden && !tabList.contains(t) && !t.closest(".tab-all")) closeTabList();
   if (!switcher.hidden && !switcher.contains(t) && !$("projBtn").contains(t)) closeSwitcher();
 });
 

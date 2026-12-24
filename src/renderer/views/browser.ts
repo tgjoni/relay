@@ -278,7 +278,7 @@ export class BrowserTab implements View {
     this.applySite();
     const pf = this.previewFile();
     // Images and videos have no source worth editing.
-    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !pf || /\.(png|jpe?g|gif|webp|mp4|m4v|mov|webm)$/i.test(pf);
+    this.el.querySelector<HTMLElement>(".pvseg")!.hidden = !pf || /\.(png|jpe?g|gif|webp|pdf|mp4|m4v|mov|webm)$/i.test(pf);
     if ((this.info?.url || "") !== this.starUrl) {
       this.starUrl = this.info?.url || "";
       if (this.bmOpen) this.closeBookmark(true);
@@ -690,6 +690,10 @@ export class BrowserTab implements View {
   // The site's own icon as a data URL, or "" to fall back to the generic browser icon.
   icon() {
     return /^data:image\//.test(this.info?.favicon || "") ? this.info!.favicon! : "";
+  }
+  // The page's current address, or "" until it has one.
+  address() {
+    return this.info?.url || "";
   }
   title() {
     const u = this.info?.url || this.initialUrl;

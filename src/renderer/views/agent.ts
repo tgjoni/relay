@@ -372,7 +372,47 @@ function openBeside(file: string, from: Element) {
   const host = from.closest(".agent-host") as HTMLElement | null;
   document.dispatchEvent(new CustomEvent("relay:openfile", { detail: { file, el: host } }));
 }
+// Paths written as plain text, outside backticks: absolute or ~/ paths, or relative ones with a folder, ending in an extension.
+const PROSE_PATH = /(^|[\s(\[{"'])((?:~\/|\/)[^\s`"'<>()[\]{}]+\.[A-Za-z0-9]{1,12}|[\w@.-]+(?:\/[\w@.-]+)+\.[A-Za-z0-9]{1,12})(?=$|[\s,;:!?)\]}"']|\.(?:\s|$))/g;
+const resolveOnce = (text: string, cwd: string) => {
+  const key = `${cwd}\n${text}`;
+  if (!resolved.has(key)) resolved.set(key, relay.fs.resolve(text, cwd).catch(() => null));
+  return resolved.get(key)!;
+};
+function linkProsePaths(root: HTMLElement, cwd: string) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement?.closest("code, pre, a, .flink, .diagram, svg") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  const nodes: Text[] = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (/[/~]/.test(n.nodeValue || "")) nodes.push(n as Text);
+  for (const node of nodes) {
+    const text = node.nodeValue || "";
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    for (const m of text.matchAll(PROSE_PATH)) {
+      const start = m.index! + m[1].length;
+      const p = m[2];
+      if (p.length > 260) continue;
+      frag.append(text.slice(last, start));
+      const span = document.createElement("span");
+      span.className = "fpath";
+      span.textContent = p;
+      frag.append(span);
+      last = start + p.length;
+      resolveOnce(p, cwd).then((r: any) => {
+        if (!r || r.kind !== "file") return;
+        span.classList.add("flink");
+        span.title = `Open ${r.path.replace(/^\/Users\/[^/]+/, "~")}`;
+        span.onclick = () => openBeside(r.path, span);
+      });
+    }
+    if (!last) continue;
+    frag.append(text.slice(last));
+    node.replaceWith(frag);
+  }
+}
 function linkFiles(root: HTMLElement, cwd: string) {
+  linkProsePaths(root, cwd);
   root.querySelectorAll<HTMLImageElement>("img.md-img[data-p]").forEach((img) => {
     const p = img.dataset.p || "";
     img.removeAttribute("data-p");
@@ -387,9 +427,7 @@ function linkFiles(root: HTMLElement, cwd: string) {
     if (c.closest("pre")) return;
     const text = (c.textContent || "").trim();
     if (text.length > 260 || !FILEISH.test(text)) return;
-    const key = `${cwd}\n${text}`;
-    if (!resolved.has(key)) resolved.set(key, relay.fs.resolve(text, cwd).catch(() => null));
-    resolved.get(key)!.then((r: any) => {
+    resolveOnce(text, cwd).then((r: any) => {
       if (!r || r.kind !== "file") return;
       c.classList.add("flink");
       c.title = `Open ${r.path.replace(/^\/Users\/[^/]+/, "~")}`;

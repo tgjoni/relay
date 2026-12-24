@@ -1,6 +1,7 @@
 export type Task = { id: string; name: string; cwd: string; url: string; sessionId?: string; createdAt: number };
 export type Kind = "browser" | "editor" | "terminal" | "agent" | "files";
-export type Tab = { id: string; kind: Kind; file?: string; url?: string; conv?: string };
+// name and at: the tab's last title and address, so it can be told apart before its page or conversation loads.
+export type Tab = { id: string; kind: Kind; file?: string; url?: string; conv?: string; name?: string; at?: string };
 // tucked: the pane is folded into a thin strip on its edge of a side by side split.
 export type Leaf = { t: "leaf"; id: string; tabs: Tab[]; active: string | null; tucked?: boolean };
 export type Split = { t: "split"; dir: "row" | "col"; ratio: number; a: Node; b: Node };
@@ -12,6 +13,7 @@ export interface View {
   focus(): void;
   title(): string;
   icon?(): string;
+  address?(): string;
   onShow?(): void;
   onHide?(): void;
   dispose(): void;
@@ -29,7 +31,7 @@ export const ICONS: Record<Kind, string> = {
   files: '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5V12a1 1 0 001 1h10a1 1 0 001-1V6a1 1 0 00-1-1H8L6.5 3.5H3a1 1 0 00-1 1z"/></svg>',
 };
 export const PREVIEW_ICON = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>';
-export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "mp4", "m4v", "mov", "webm"];
+export const PREVIEW_EXTS = ["md", "mdx", "markdown", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "pdf", "mp4", "m4v", "mov", "webm"];
 export const previewable = (file: string) => /\.design\.json$/i.test(file) || PREVIEW_EXTS.includes(file.split(".").pop()?.toLowerCase() || "");
 // How sure we are that typed or pasted text is a file path rather than a search.
 // "strong": starts with /, ~, ./ or file://. "weak": a single token with a slash in it, like src/main.ts or src/views.
@@ -41,7 +43,8 @@ export function pathLikeness(raw: string): "strong" | "weak" | null {
   return null;
 }
 export const looksLikePath = (s: string) => pathLikeness(s) !== null;
-export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}`;
+// PDFs open fit to width with the thumbnail sidebar closed, which suits a pane beside the chat.
+export const previewUrl = (file: string) => `relay://preview/?f=${encodeURIComponent(file)}${/\.pdf$/i.test(file) ? "#navpanes=0&view=FitH" : ""}`;
 // Any view can ask the shell to open a preview tab for a file by dispatching this event on document.
 export const requestPreview = (file: string) => document.dispatchEvent(new CustomEvent("relay:preview", { detail: { file } }));
 export const TIME_ICON = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
