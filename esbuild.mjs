@@ -5,7 +5,7 @@ const watch = process.argv.includes("--watch");
 mkdirSync("dist", { recursive: true });
 
 const main = {
-  entryPoints: ["src/main/main.ts", "src/main/preload.ts", { in: "src/mcp/server.ts", out: "mcp-server" }, { in: "src/main/tv-scan.ts", out: "tv-scan" }],
+  entryPoints: ["src/main/main.ts", "src/main/preload.ts", { in: "src/mcp/server.ts", out: "mcp-server" }, { in: "src/main/tv-scan.ts", out: "tv-scan" }, "src/main/swarm-guard-hook.ts"],
   outdir: "dist",
   bundle: true,
   platform: "node",

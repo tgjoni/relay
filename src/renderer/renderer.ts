@@ -7,6 +7,7 @@ import { TerminalTab } from "./views/terminal";
 import { BrowserTab, onPick, onAudioChange, isAudible, taskIsAudible, browserBarAutoHide, toggleBrowserBarAutoHide, setFocusPageBar } from "./views/browser";
 import { setOverlay, overlayOpen, onOverlayChange } from "./overlay";
 import { AgentTab, onAgentChange, agentStatus, convStatus, dropSession, planUsage, projectUsage, totalCost } from "./views/agent";
+import { needs, onSwarmChange, Need } from "./views/crew";
 const KEYS_ICON = `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="1.5" y="4" width="13" height="8.5" rx="1.8"/><path d="M4 6.6h.01M6.4 6.6h.01M8.8 6.6h.01M11.2 6.6h.01M4 9.4h.01M11.2 9.4h.01M6 9.9h3.6"/></svg>`;
 const PROJECT_ICON = `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5V12a1 1 0 001 1h10a1 1 0 001-1V6a1 1 0 00-1-1H8L6.5 3.5H3a1 1 0 00-1 1z"/></svg>`;
 // Speaker shown on a tab and on a project while one of its pages plays sound.
@@ -738,10 +739,46 @@ function renderProjects() {
   $("projDot").className = `pdot ${st}`;
   $("projMeta").textContent = task ? task.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
   refreshBranch();
+  // The list names each project, and it can be drawn before the projects have loaded.
+  renderNeeds();
   // agent tab dots
   if (layout) for (const l of leaves(layout)) if (l.tabs.some((t) => t.kind === "agent")) renderTabs(l);
 }
 onAgentChange(renderProjects);
+
+// ---------- needs you: open questions and commit approvals from workers, across projects ----------
+let lastNeed = "";
+async function goToNeed(taskId: string, conv: string) {
+  if (!tasks.some((t) => t.id === taskId)) return;
+  if (activeId !== taskId) await selectTask(taskId);
+  if (!layout) return;
+  const detail = { conv, found: false };
+  document.dispatchEvent(new CustomEvent("relay:openconv", { detail }));
+  // Its tab may have been closed; workers keep going without one.
+  if (!detail.found) addTab((leaves(layout).find((l) => l.tabs.some((t) => t.kind === "agent")) || leaves(layout)[0]).id, mkTab("agent", conv === taskId ? {} : { conv }));
+  for (const v of views.values()) if (v.kind === "agent" && (v as AgentTab).conv === conv && v.el.isConnected) requestAnimationFrame(() => (v as AgentTab).focusNeed());
+}
+function openNeed(n: Need) {
+  lastNeed = n.id;
+  renderNeeds();
+  return goToNeed(n.taskId, n.conv);
+}
+function nextNeed() {
+  const all = needs();
+  if (!all.length) return toast("Nothing needs you right now.");
+  openNeed(all[(all.findIndex((n) => n.id === lastNeed) + 1) % all.length]);
+}
+function renderNeeds() {
+  const el = $("railNeeds");
+  const all = needs();
+  el.hidden = !all.length;
+  el.innerHTML = all.length
+    ? `<div class="rail-label">Needs you<kbd>⌘J</kbd></div>` + all.map((n, i) => `<button class="ny-item" data-i="${i}"><span class="pdot needs-you"></span><span class="ny-t">${esc(n.text)}<small>${esc(tasks.find((t) => t.id === n.taskId)?.name || "")}</small></span></button>`).join("")
+    : "";
+  el.querySelectorAll<HTMLButtonElement>(".ny-item").forEach((b) => (b.onclick = () => openNeed(all[Number(b.dataset.i)])));
+}
+onSwarmChange(renderNeeds);
+relay.swarm.onGoto(({ taskId, conv }: { taskId: string; conv: string }) => goToNeed(taskId, conv));
 // Delegated, because the first click of a double click can select the project and redraw the list.
 $("railProjects").addEventListener("dblclick", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>(".pi");
@@ -1078,6 +1115,7 @@ const SHORTCUTS: { title: string; items: Shortcut[] }[] = [
     { keys: ["/"], what: "Commands, Tab to complete", note: "At the start of the input" },
   ] },
   { title: "Everywhere", items: [
+    { keys: ["⌘", "J"], what: "Next thing that needs you", note: "Then 1, 2 or 3 to answer" },
     { keys: ["⌘", "K"], what: "Actions and projects" },
     { keys: ["⌘", "/"], what: "This list" },
     { keys: ["Esc"], what: "Close a menu or dialog" },
@@ -1382,7 +1420,7 @@ function splitBesideAgent(root: PaneNode): { root: PaneNode; leaf: Leaf } {
 }
 // Claude opening, switching or closing browser tabs. Never moves keyboard focus, so typing in the chat is not interrupted.
 // For a project that is not on screen, its saved layout is edited so the tab is there when the user comes back.
-relay.browser.onAgent(({ taskId, op, tabId, url, activate, near }: { taskId: string; op: string; tabId: string; url?: string; activate?: boolean; near?: string | null }) => {
+relay.browser.onAgent(({ taskId, op, tabId, url, activate, near, keep }: { taskId: string; op: string; tabId: string; url?: string; activate?: boolean; near?: string | null; keep?: string }) => {
   const live = current()?.id === taskId && !!layout;
   let root: PaneNode | null = live ? layout : null;
   if (!live) {
@@ -1391,7 +1429,12 @@ relay.browser.onAgent(({ taskId, op, tabId, url, activate, near }: { taskId: str
     } catch {}
     if (!root) return;
   }
-  const browserLeaf = () => (near && leafOfTab(root!, near)) || leaves(root!).find((l) => l.tabs.some((t) => t.kind === "browser" && t.id === l.active)) || leaves(root!).find((l) => l.tabs.some((t) => t.kind === "browser"));
+  // A pane showing the conversation in `keep` has a question the user still has to answer, so a page never covers it.
+  const covers = (l: Leaf) => !!keep && l.tabs.some((t) => t.id === l.active && t.kind === "agent" && (t.conv || taskId) === keep);
+  const browserLeaf = () => {
+    const free = leaves(root!).filter((l) => !covers(l));
+    return (near && free.find((l) => l.tabs.some((t) => t.id === near))) || free.find((l) => l.tabs.some((t) => t.kind === "browser" && t.id === l.active)) || free.find((l) => l.tabs.some((t) => t.kind === "browser")) || (keep ? free[0] : undefined);
+  };
   if (op === "open") {
     if (leafOfTab(root!, tabId)) return;
     let l = browserLeaf();
@@ -1407,10 +1450,38 @@ relay.browser.onAgent(({ taskId, op, tabId, url, activate, near }: { taskId: str
     if (activate || !l.active) l.active = tabId;
     if (live) l.tabs.length === 1 ? render() : (renderTabs(l), showActive(l));
   } else if (op === "activate") {
-    const l = leafOfTab(root!, tabId);
+    let l = leafOfTab(root!, tabId);
     if (!l || l.active === tabId) return;
+    if (covers(l)) {
+      const from = l;
+      const tab = from.tabs.find((t) => t.id === tabId)!;
+      from.tabs = from.tabs.filter((t) => t !== tab);
+      l = browserLeaf();
+      if (!l) {
+        const split = splitBesideAgent(root!);
+        root = split.root;
+        l = split.leaf;
+        if (live) layout = root;
+      }
+      l.tabs.push(tab);
+      l.active = tabId;
+      if (live) (render(), saveLayout());
+      else localStorage.setItem(`relay.layout.${taskId}`, JSON.stringify(root));
+      return;
+    }
     l.active = tabId;
     if (live) (renderTabs(l), showActive(l));
+  } else if (op === "drop") {
+    // A server Relay started has stopped, so tabs on its address have nothing to show.
+    const origin = url!.replace(/\/$/, "");
+    const gone = (t: Tab) => t.kind === "browser" && `${(t.at || t.url || "").replace(/[?#].*$/, "")}/`.startsWith(`${origin}/`);
+    const ids = leaves(root!).flatMap((l) => l.tabs.filter(gone).map((t) => t.id));
+    if (!ids.length) return;
+    if (live) return ids.forEach(closeTab);
+    for (const l of leaves(root!)) {
+      l.tabs = l.tabs.filter((t) => !gone(t));
+      if (!l.tabs.some((t) => t.id === l.active)) l.active = l.tabs[0]?.id || null;
+    }
   } else if (op === "close") {
     if (!leafOfTab(root!, tabId)) return;
     if (live) return closeTab(tabId);
@@ -1569,6 +1640,7 @@ document.addEventListener("relay:zoom", (e) => {
   window.addEventListener("keydown", lightboxKey, true);
   setOverlay(true);
 });
+document.addEventListener("relay:openurl", (e) => openUrlTab((e as CustomEvent).detail));
 // A click in the Files tab: previewable files open as a preview, the rest in the editor, in another pane so the tree stays put.
 document.addEventListener("relay:openfile", (e) => {
   const { file, el } = (e as CustomEvent).detail as { file: string; el: HTMLElement };
@@ -1876,6 +1948,7 @@ window.addEventListener("keydown", (e) => {
   else if (k === "\\" && !e.shiftKey) (e.preventDefault(), toggleTuck());
   else if ((k === "A" || k === "a") && e.shiftKey) (e.preventDefault(), focusedLeaf && openTabList(focusedLeaf));
   else if (k === "k" && !e.shiftKey) (e.preventDefault(), openFinder());
+  else if (k === "j" && !e.shiftKey) (e.preventDefault(), nextNeed());
   else if (k === "o" || (k === "n" && e.shiftKey)) (e.preventDefault(), openNewTask());
   else if (k === "s") (e.preventDefault(), (fv as EditorTab)?.save?.());
   else if (k === "d" && !e.shiftKey) (e.preventDefault(), split("row"));

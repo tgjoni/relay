@@ -19,6 +19,7 @@
     "package": "node esbuild.mjs && electron-packager . Relay --platform=darwin --arch=x64 --icon=build/icon --out=release --overwrite --app-bundle-id=dev.relay.app --protocol=http --protocol-name=\"Web site URL\" --protocol=https --protocol-name=\"Secure web site URL\" --ignore=\"^/(src|design|research|release|build/icon.iconset|tools|\\.backup-[^/]*|\\.gitignore|\\.github|\\.nvmrc|esbuild\\.mjs|README\\.md|CLAUDE\\.md)\" --prune=true --asar=false",
     "install-app": "npm run package && rm -rf /Applications/Relay.app && cp -R release/Relay-darwin-x64/Relay.app /Applications/Relay.app && echo installed to /Applications/Relay.app",
     "test:handoff": "node tools/test-handoff.mjs",
+    "test:swarm": "node tools/test-swarm.mjs",
     "eval:fork": "node tools/eval-fork.mjs",
     "e2e:fork": "node esbuild.mjs && node tools/e2e-fork.mjs",
     "dev": "node esbuild.mjs && concurrently -k -n build,app \"node esbuild.mjs --watch\" \"electronmon .\""

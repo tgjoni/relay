@@ -115,6 +115,12 @@ export function stepLabel(name: string, input: any, cwd: string): StepLabel {
     else target = input?.selector ? String(input.selector) : input?.ref != null ? `element ${input.ref}` : "";
     return { kind: "browser", verb, target: short(target) };
   }
+  const crew: Record<string, [string, string]> = {
+    swarm_research: ["Start research", input?.title], swarm_spawn: ["Start worker", input?.title], swarm_status: ["Check on the workers", ""], swarm_message: ["Message worker", input?.id], swarm_stop: ["Stop worker", input?.id], swarm_ask_user: ["Ask you", input?.question],
+    swarm_note_decision: ["Decide", input?.text], swarm_combine: ["Combine the parts", ""], swarm_request_commit: ["Check, then ask to commit", String(input?.message || "").split("\n")[0]],
+  };
+  const c = crew[name.replace(/^mcp__relay__/, "")];
+  if (c) return { kind: "other", verb: c[0], target: short(String(c[1] || ""), 60) };
   const bare = name.replace(/^mcp__/, "").replace(/__/g, " ");
   return { kind: "other", verb: bare, target: "" };
 }

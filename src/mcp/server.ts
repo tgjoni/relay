@@ -5,11 +5,12 @@ import * as readline from "node:readline";
 const PORT = Number(process.env.RELAY_PORT);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const TASK = process.env.RELAY_TASK || "";
+const KEY = process.env.RELAY_KEY || "";
 const TOOLS: any[] = JSON.parse(process.env.RELAY_TOOLS || "[]");
 
 function call(name: string, args: any): Promise<any> {
   return new Promise((resolve) => {
-    const body = JSON.stringify({ token: TOKEN, taskId: TASK, name, args });
+    const body = JSON.stringify({ token: TOKEN, taskId: TASK, key: KEY, name, args });
     const req = http.request({ host: "127.0.0.1", port: PORT, path: "/tool", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {
       let data = "";
       res.on("data", (c) => (data += c));

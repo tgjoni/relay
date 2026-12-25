@@ -1,4 +1,4 @@
-import { app, nativeTheme, BrowserWindow, WebContentsView, ipcMain, dialog, shell, protocol, Menu, net, session, clipboard, nativeImage, ClipboardItem, webContents, screen } from "electron";
+import { app, nativeTheme, Notification, BrowserWindow, WebContentsView, ipcMain, dialog, shell, protocol, Menu, net, session, clipboard, nativeImage, ClipboardItem, webContents, screen } from "electron";
 import { spawn, execFile, execFileSync, ChildProcess } from "node:child_process";
 import { promises as fs, existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
@@ -12,6 +12,9 @@ import { previewResponse, previewable } from "./preview";
 import { startToolServer, TOOL_DEFS, Target } from "./browser-tools";
 import { sendToTv, listTvs, forgetTv, addTvByIp } from "./tv";
 import { buildHandoff } from "./handoff";
+import { createSwarms, Swarms } from "./swarm";
+import { LEAD_PROMPT } from "./swarm-prompts";
+import { boxed } from "./swarm-guard";
 import { createTimeTracker } from "./timetrack";
 import { timePage } from "./time-page";
 import { initLogins, loadLogins, importCsv, loginsFor, loginById, sameSite, fillScript, autofillScript, count as loginCount, encrypted as loginsEncrypted } from "./logins";
@@ -61,7 +64,7 @@ let win: BrowserWindow | null = null;
 const ptys = new Map<string, pty.IPty>();
 // One long lived Claude process per conversation. A conversation is a Claude tab; the first one in a project is keyed by the project id.
 // The process stays up between turns and takes each new message on stdin, so only the first turn pays for startup and MCP connects.
-type Agent = { child: ChildProcess; model: string; busy: boolean; provider?: "cursor"; oneShot?: boolean; idleTimer?: ReturnType<typeof setTimeout>; cancelTimer?: ReturnType<typeof setTimeout> };
+type Agent = { child: ChildProcess; model: string; busy: boolean; provider?: "cursor"; oneShot?: boolean; swarm?: string; wake?: boolean; background?: Set<string>; idleTimer?: ReturnType<typeof setTimeout>; cancelTimer?: ReturnType<typeof setTimeout> };
 const agents = new Map<string, Agent>();
 const agentTask = new Map<string, string>();
 // An idle process holds memory and MCP servers; drop it after a while and resume the session on the next message.
@@ -73,6 +76,8 @@ function stopAgent(conv: string) {
   clearTimeout(a.idleTimer);
   clearTimeout(a.cancelTimer);
   a.child.kill();
+  // Its background agents and commands went with it.
+  send("agent:event", { taskId: agentTask.get(conv) || conv, conv, ev: { type: "relay-gone" } });
 }
 
 // Time tracking starts once the app is ready (powerMonitor needs it). Agent status changes feed it from send().
@@ -331,7 +336,7 @@ const PAGE_SCROLLBARS = `
   ::-webkit-scrollbar-thumb:hover{background-color:rgba(115,115,115,.65)}
   ::-webkit-scrollbar-button{display:none;width:0;height:0}
 `;
-const SHELL_KEYS = new Set(["l", "t", "w", "k", "p", "b", "d", "n", "o", "r", "[", "]", "1", "2", "3", "4", "/", "\\"]);
+const SHELL_KEYS = new Set(["l", "t", "w", "j", "k", "p", "b", "d", "n", "o", "r", "[", "]", "1", "2", "3", "4", "/", "\\"]);
 // Site icons for the tab strip. Fetched in the main process through the page's own session and handed
 // to the shell as data URLs, so the shell's CSP stays closed to the network. Cached per icon URL.
 const faviconCache = new Map<string, Promise<string>>();
@@ -923,7 +928,7 @@ async function tabTool(taskId: string, name: string, args: any): Promise<string>
     const slot = getSlot(`${taskId}:${tabId}`);
     const tab = openTab(slot, normalizeUrl(url), true);
     // The renderer turns the slot into a Relay tab next to the one Claude was using.
-    send("browser:agent", { taskId, op: "open", tabId, url: normalizeUrl(url), activate: !args.background, near: from ? slotTabId(from.key) : null });
+    send("browser:agent", { taskId, op: "open", tabId, url: normalizeUrl(url), activate: !args.background, near: from ? slotTabId(from.key) : null, keep: args.keep });
     if (!args.background || !from) agentSlot.set(taskId, slot.key);
     await waitForLoad(tab.view.webContents);
     const wc = tab.view.webContents;
@@ -1059,6 +1064,7 @@ ipcMain.handle("tasks:delete", (_e, taskId: string) => {
     stopAgent(conv);
     agentTask.delete(conv);
   }
+  swarms?.closeProject(taskId).catch((e) => console.error(`[swarm] ${e.message}`));
   // Relay's own copies of the project's conversations (Cursor transcripts, fork snapshots) go with it.
   const gone = state.tasks.find((t) => t.id === taskId);
   if (gone) for (const conv of new Set([taskId, ...Object.keys(gone.sessions || {}), ...Object.keys(gone.providers || {}), ...Object.keys(gone.forks || {})])) dropRelayTranscript(conv);
@@ -1202,21 +1208,22 @@ const RELAY_PROMPT =
       "This chat renders a fenced mermaid code block as a diagram and shows any image file (png, jpg, gif, webp, svg) you write or mention by path as a thumbnail, so for diagrams write mermaid, for a simple SVG put the markup in a fenced svg code block and it is drawn right there, and for logos, charts and other pictures save an image file and state its full path in your reply. Never tell the user that this chat cannot show images or SVG. " +
       "Never use Playwright, Puppeteer, Chrome extensions, curl to fetch the page, or open any other browser, and never say you cannot access the browser. Ask the user to log in only if the page shows a login screen.";
 // Relay's own MCP server for a project: browser tools and open_preview, talking back to this app over the tool bridge.
-function relayMcpServer(taskId: string) {
+// key tells the bridge which agent is calling, for the swarm tools; tools replaces the browser tools (see swarm.ts).
+function relayMcpServer(taskId: string, key = "", tools: unknown[] = TOOL_DEFS) {
   if (!toolBridge) return null;
   return {
     command: process.execPath,
     args: [path.join(__dirname, "mcp-server.js")],
-    env: { ELECTRON_RUN_AS_NODE: "1", RELAY_PORT: String(toolBridge.port), RELAY_TOKEN: toolBridge.token, RELAY_TASK: taskId, RELAY_TOOLS: JSON.stringify(TOOL_DEFS) },
+    env: { ELECTRON_RUN_AS_NODE: "1", RELAY_PORT: String(toolBridge.port), RELAY_TOKEN: toolBridge.token, RELAY_TASK: taskId, RELAY_KEY: key, RELAY_TOOLS: JSON.stringify(tools) },
   };
 }
 // The Cursor CLI takes MCP servers only from ~/.cursor/mcp.json, the project, or a plugin. Relay hands it a small plugin
 // of its own under ~/.relay (passed with --plugin-dir), so nothing is written into the project or the user's Cursor
 // settings, and the bridge token stays in Relay's folder. Cursor names its tools plugin-Relay-relay.
-function cursorPluginFor(taskId: string): string | null {
-  const relay = relayMcpServer(taskId);
+function cursorPluginFor(taskId: string, name = taskId, key = "", tools: unknown[] = TOOL_DEFS): string | null {
+  const relay = relayMcpServer(taskId, key, tools);
   if (!relay) return null;
-  const dir = path.join(stateDir, "cursor", taskId.replace(/[^A-Za-z0-9_-]/g, "_"));
+  const dir = path.join(stateDir, "cursor", name.replace(/[^A-Za-z0-9_-]/g, "_"));
   mkdirSync(path.join(dir, ".cursor-plugin"), { recursive: true, mode: 0o700 });
   writeFileSync(path.join(dir, ".cursor-plugin", "plugin.json"), JSON.stringify({ name: "relay", displayName: "Relay", version: "1.0.0", description: "Relay's browser tools and previews", mcpServers: "./.mcp.json" }, null, 2));
   writeFileSync(path.join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { relay } }, null, 2), { mode: 0o600 });
@@ -1253,11 +1260,23 @@ async function buildPrompt(text: string, browserSlot?: string, context?: string,
   if (images?.length) prompt += `\n\nThe user attached ${images.length === 1 ? "an image" : "images"}. View ${images.length === 1 ? "it" : "them"} with the Read tool:\n${images.map((f) => `- ${f}`).join("\n")}`;
   return prompt;
 }
-ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, conv: convIn, images, model, provider }: { taskId: string; text: string; browserSlot?: string; context?: string; conv?: string; images?: string[]; model?: string; provider?: string }) => {
+// The model a conversation last used, so a message from Relay goes to the same one.
+const leadModel = new Map<string, string>();
+type SendInput = { taskId: string; text: string; browserSlot?: string; context?: string; conv?: string; images?: string[]; model?: string; provider?: string; wake?: string };
+ipcMain.handle("agent:send", (_e, input: SendInput) => sendToAgent({ ...input, wake: undefined }));
+// wake: the message is Relay's own, about the conversation's workers (see swarm.ts), and holds the line shown in the chat.
+async function sendToAgent({ taskId, text, browserSlot, context, conv: convIn, images, model, provider, wake }: SendInput): Promise<{ ok: boolean; error?: string }> {
   const conv = convIn || taskId;
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, error: "no task" };
-  if (agents.get(conv)?.busy) return { ok: false, error: "The agent is already working in this conversation" };
+  const now = agents.get(conv);
+  // The user's message can cross one from Relay. Claude Code takes it from stdin and answers it next.
+  const crossing = !wake && !!now?.busy && !!now.wake && !!now.child.stdin?.writable;
+  if (now?.busy && !crossing) return { ok: false, error: "The agent is already working in this conversation" };
+  if (!wake && provider !== "cursor" && swarms) {
+    const extra = swarms.contextFor(conv, text);
+    if (extra) context = [context, extra].filter(Boolean).join("\n\n");
+  }
   const basePrompt = await buildPrompt(text, browserSlot, context, images);
   // A conversation belongs to one agent. The other one cannot pick up its session, so it is refused rather than started afresh.
   const want: "claude" | "cursor" = provider === "cursor" ? "cursor" : "claude";
@@ -1282,13 +1301,21 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
   const userMsg = JSON.stringify({ type: "user", message: { role: "user", content: prompt } }) + "\n";
   const wantModel = model && /^[A-Za-z0-9._\[\]=,-]{1,80}$/.test(model) ? model : "";
   if (want === "cursor") return startCursorTurn(task, conv, text, prompt, wantModel);
+  leadModel.set(conv, wantModel);
+  if (crossing && agents.get(conv) === now && now?.busy) {
+    now.child.stdin!.write(userMsg);
+    return { ok: true };
+  }
   const live = agents.get(conv);
-  // A different model needs a fresh process; the session carries over through --resume.
-  if (live && live.model !== wantModel) stopAgent(conv);
+  // A different model needs a fresh process; the session carries over through --resume. So does a swarm starting or
+  // ending, which puts the process in or out of its sandbox.
+  const stamp = swarms?.leadStamp(conv) || "";
+  if (live && (live.model !== wantModel || (live.swarm || "") !== stamp)) stopAgent(conv);
   const running = agents.get(conv);
   if (running && running.child.stdin?.writable) {
     clearTimeout(running.idleTimer);
     running.busy = true;
+    running.wake = !!wake;
     send("agent:status", { taskId, conv, status: "running" });
     running.child.stdin.write(userMsg);
     return { ok: true };
@@ -1298,14 +1325,15 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
   // Relay is the user's own desktop agent, so approve everything; the browser tool blocklist below still applies.
   const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"];
   if (toolBridge) {
-    const mcpConfig = path.join(stateDir, `mcp-${taskId}.json`);
-    writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { relay: relayMcpServer(taskId)! } }), { mode: 0o600 });
+    const canSwarm = !!swarms;
+    const mcpConfig = path.join(stateDir, `mcp-${conv}.json`);
+    writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { relay: canSwarm ? relayMcpServer(taskId, swarms!.leadKey(taskId, conv), [...TOOL_DEFS, ...swarms!.leadTools])! : relayMcpServer(taskId)! } }), { mode: 0o600 });
+    if (canSwarm) args.push("--settings", swarms!.leadSettings(conv));
     // Not strict: the user's own MCP servers (~/.claude.json, project .mcp.json, claude.ai connectors) load alongside relay.
     args.push("--mcp-config", mcpConfig);
     args.push("--allowedTools", "mcp__relay");
     args.push("--disallowedTools", "mcp__playwright", "mcp__claude-in-chrome", "mcp__puppeteer", "mcp__chrome-devtools");
-    args.push("--append-system-prompt", RELAY_PROMPT);
-
+    args.push("--append-system-prompt", canSwarm ? `${RELAY_PROMPT} ${LEAD_PROMPT}` : RELAY_PROMPT);
   }
   if (wantModel) args.push("--model", wantModel);
   const resumeId = conv === taskId ? task.sessionId : task.sessions?.[conv];
@@ -1327,8 +1355,10 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
     delete task.providers[conv];
     saveState();
   }
-  const child = spawn(claudeBin, args, { cwd: task.cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"] });
-  const agent: Agent = { child, model: wantModel, busy: true };
+  const box = stamp ? await swarms!.leadBox(conv) : null;
+  const [bin, binArgs] = box ? boxed(box, claudeBin, args) : [claudeBin, args];
+  const child = spawn(bin, binArgs, { cwd: task.cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const agent: Agent = { child, model: wantModel, busy: true, swarm: stamp, wake: !!wake };
   agents.set(conv, agent);
   agentTask.set(conv, taskId);
   const current = () => agents.get(conv) === agent;
@@ -1336,8 +1366,15 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
     agent.busy = false;
     clearTimeout(agent.cancelTimer);
     clearTimeout(agent.idleTimer);
-    agent.idleTimer = setTimeout(() => current() && !agent.busy && stopAgent(conv), AGENT_IDLE_MS);
+    const drop = () => {
+      if (!current() || agent.busy) return;
+      // Work it started in the background would end with it.
+      if (agent.background?.size) agent.idleTimer = setTimeout(drop, AGENT_IDLE_MS);
+      else stopAgent(conv);
+    };
+    agent.idleTimer = setTimeout(drop, AGENT_IDLE_MS);
     send("agent:status", { taskId, conv, status: "needs-you" });
+    swarms?.leadIdle(conv);
   };
   child.stdin!.on("error", () => {});
   child.stdin!.write(userMsg);
@@ -1359,6 +1396,10 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
           if (conv === taskId) task.sessionId = ev.session_id;
           else (task.sessions ||= {})[conv] = ev.session_id;
           saveState();
+        }
+        if (ev.type === "system" && ev.task_id) {
+          if (ev.subtype === "task_started") (agent.background ||= new Set()).add(ev.task_id);
+          else if (ev.subtype === "task_notification" || (ev.subtype === "task_updated" && ev.patch?.status && ev.patch.status !== "running")) agent.background?.delete(ev.task_id);
         }
         // Between turns Claude can start one on its own, for example when a background task finishes.
         if (!agent.busy && ev.type === "assistant") {
@@ -1389,9 +1430,10 @@ ipcMain.handle("agent:send", async (_e, { taskId, text, browserSlot, context, co
     const noForkFlag = pendingFork?.mode === "native" && /unknown option.*resume-session-at|resume-session-at.*(unknown|not supported)/i.test(errBuf);
     if (wasBusy && code && code !== 0) send("agent:event", { taskId, conv, ev: { type: "error", text: noForkFlag ? "This version of Claude Code cannot fork a conversation (it does not know --resume-session-at). Update Claude Code, or start a new conversation." : errBuf.trim() || `claude exited ${code}` } });
     if (wasBusy) send("agent:status", { taskId, conv, status: "needs-you" });
+    if (wasBusy) swarms?.leadIdle(conv);
   });
   return { ok: true };
-});
+}
 // ---- Cursor: the Cursor CLI in print mode, one process per turn, resumed by chat id ----
 // Its events are close cousins of Claude Code's. They are translated here into the shapes the renderer already draws:
 // assistant text and tool_use blocks, user tool_result blocks, stream_event deltas and a result. Thinking and the
@@ -1713,6 +1755,95 @@ ipcMain.handle("agent:compare", async (_e, { taskId, runId, text, browserSlot, c
   return { ok: true };
 });
 
+// ---- swarms: workers building parts of a job in copies of the project (see swarm.ts) ----
+let swarms: Swarms | null = null;
+// A picture of a page, taken in a window that is never shown.
+async function pictureOf(url: string): Promise<string | null> {
+  const w = new BrowserWindow({ show: false, width: 1280, height: 800, webPreferences: { offscreen: true, sandbox: true, contextIsolation: true } });
+  try {
+    await Promise.race([w.loadURL(url), new Promise((r) => setTimeout(r, 15000))]);
+    await new Promise((r) => setTimeout(r, 1500));
+    const img = await w.webContents.capturePage();
+    if (img.isEmpty()) return null;
+    const dir = path.join(stateDir, "shots");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `build-${Date.now()}-${id()}.png`);
+    await fs.writeFile(file, img.resize({ width: 960 }).toPNG());
+    return file;
+  } catch {
+    return null;
+  } finally {
+    w.destroy();
+  }
+}
+const notices = new Set<Notification>();
+function startSwarms() {
+  swarms = createSwarms({
+    stateDir,
+    guardScript: path.join(__dirname, "swarm-guard-hook.js"),
+    cwd: (taskId) => state.tasks.find((t) => t.id === taskId)?.cwd,
+    claude: findClaude,
+    cursor: findCursor,
+    mcpServer: relayMcpServer,
+    cursorPlugin: (name, taskId, key, tools) => cursorPluginFor(taskId, name, key, tools),
+    cursorTool,
+    leadBusy: (conv) => !!agents.get(conv)?.busy,
+    wake: (taskId, conv, title, text) => {
+      const line = title.replace(/["<>\n]/g, " ").slice(0, 200);
+      send("agent:event", { taskId, conv, ev: { type: "relay-note", text: line } });
+      sendToAgent({ taskId, conv, wake: line, model: leadModel.get(conv), text: `<relay_update title="${line}">\n${text}\n</relay_update>` }).then((r) => {
+        if (!r.ok) send("agent:event", { taskId, conv, ev: { type: "error", text: r.error } });
+      });
+    },
+    publish: (views) => send("swarm:state", views),
+    notify: ({ title, body, taskId, conv }) => {
+      if (win?.isFocused() || !Notification.isSupported()) return;
+      const n = new Notification({ title, body });
+      // Kept until it is closed, or it is collected and its click does nothing.
+      notices.add(n);
+      n.on("close", () => notices.delete(n));
+      n.on("click", () => {
+        notices.delete(n);
+        if (!win || win.isDestroyed()) return;
+        if (win.isMinimized()) win.restore();
+        win.show();
+        app.focus({ steal: true });
+        send("swarm:goto", { taskId, conv });
+      });
+      n.show();
+    },
+    capture: pictureOf,
+    closeTabs: (taskId, url) => send("browser:agent", { taskId, op: "drop", tabId: "", url }),
+    openTab: (taskId, url, keep) => {
+      const open = projectSlots(taskId).find((s) => activeTab(s)?.view.webContents.getURL() === url);
+      if (open) {
+        activeTab(open)!.view.webContents.reload();
+        send("browser:agent", { taskId, op: "activate", tabId: slotTabId(open.key), keep });
+      } else tabTool(taskId, "browser_new_tab", { url, keep }).catch(() => {});
+    },
+  });
+}
+ipcMain.handle("swarm:list", () => swarms?.views() || []);
+ipcMain.handle("swarm:builds", async (_e, { taskId, conv, text, models, browserSlot, context, images }: { taskId: string; conv: string; text: string; models: { provider: string; model: string; label?: string }[]; browserSlot?: string; context?: string; images?: string[] }) =>
+  swarms ? swarms.builds(taskId, conv, text, await buildPrompt(text, browserSlot, context, images, true), models) : { ok: false, error: "Relay is still starting." });
+// The user's own clicks. Committing, merging and pushing happen nowhere else.
+ipcMain.handle("swarm:do", (_e, act: string, id: string, a?: string, b?: string | number) => {
+  if (!swarms) return;
+  switch (act) {
+    case "answer": return swarms.answer(id, String(a), Number(b));
+    case "approve": return swarms.approve(id, a === "branch" ? "branch" : "merge", String(b ?? ""));
+    case "later": return swarms.later(id);
+    case "undo": return swarms.undo(id);
+    case "push": return swarms.push(id);
+    case "keep": return swarms.keep(id, String(a));
+    case "stop": return swarms.stop(id, a);
+    case "resume": return swarms.carryOn(id, String(a));
+    case "close": return swarms.close(id);
+    case "open": return swarms.open(id, String(a));
+    case "diff": return swarms.diff(id, String(a));
+  }
+});
+
 // Everything a conversation's Claude Code has running: its own process and every descendant (shells, scripts, servers, MCP servers).
 // Claude Code tags what it starts with CLAUDE_CODE_SESSION_ID, so processes that detached or outlived it (a dev server left running)
 // are found by that tag. The environment is only matched here, never passed on.
@@ -1887,7 +2018,8 @@ ipcMain.handle("agent:cancel", (_e, taskId: string, conv?: string) => {
 });
 ipcMain.handle("agent:reset", (_e, taskId: string, conv?: string) => {
   const task = state.tasks.find((t) => t.id === taskId);
-  if (!task) return;
+  // Workers report to this conversation, so it stays until they are finished or discarded.
+  if (!task || swarms?.busy(conv || taskId)) return;
   stopAgent(conv || taskId);
   if (!conv || conv === taskId) delete task.sessionId;
   else if (task.sessions) delete task.sessions[conv];
@@ -1909,8 +2041,8 @@ const SESSION_ID = /^[0-9a-f-]{36}$/i;
 // The prompt as the user typed it: Relay appends the browser tab and the picked element to what it sends.
 function promptText(content: any): string | null {
   const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n") : "";
-  const text = raw.split(/\n\n(?:<(?:browser_tab|selected_element|earlier_conversation)[ >]|The user attached (?:an image|images)\. )/)[0].trim();
-  if (!text || /^<(command-|local-command|system-reminder)/.test(text) || text.startsWith("Caveat:")) return null;
+  const text = raw.split(/\n\n(?:<(?:browser_tab|selected_element|earlier_conversation|relay_update)[ >]|The user attached (?:an image|images)\. )/)[0].trim();
+  if (!text || /^<(command-|local-command|system-reminder|relay_update)/.test(text) || text.startsWith("Caveat:")) return null;
   return text;
 }
 // Images pasted into the composer, from the list Relay appends to the prompt, so a reopened conversation still shows them.
@@ -1920,6 +2052,16 @@ function pastedImages(content: any): string[] | undefined {
   const dir = path.join(stateDir, "pastes") + path.sep;
   const list = m ? m[1].split("\n").map((l) => l.replace(/^- /, "").trim()).filter((f) => f.startsWith(dir) && existsSync(f)) : [];
   return list.length ? list : undefined;
+}
+// How Claude Code tells the conversation that a background agent or command ended: a user message between turns, or an
+// attachment when it lands during one.
+function taskEnd(e: any): any | null {
+  const c = e.type === "attachment" ? e.attachment?.type === "queued_command" && e.attachment.prompt : e.type === "user" && e.message?.content;
+  const raw = typeof c === "string" ? c : Array.isArray(c) ? String(c[0]?.text || "") : "";
+  if (!raw.startsWith("<task-notification>")) return null;
+  const tag = (name: string) => (new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(raw)?.[1] || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
+  const status = tag("status");
+  return status ? { type: "relay-task-end", timestamp: e.timestamp, toolUseId: tag("tool-use-id"), status, summary: (tag("result") || tag("summary")).slice(0, 4000) } : null;
 }
 // stopAt ends the read after that message (a fork not yet started shows its parent up to there); cutAt marks where a
 // started fork's own conversation begins.
@@ -1938,15 +2080,21 @@ function readTranscript(cwd: string, id: string, maxBytes?: number, opts: { stop
       continue;
     }
     if (e.isSidechain || e.isMeta) continue;
+    const ended = taskEnd(e);
+    if (ended) out.push(ended);
     if (e.type === "assistant") out.push({ type: "assistant", uuid: e.uuid, timestamp: e.timestamp, message: { content: (e.message?.content || []).filter((b: any) => b.type === "text" || b.type === "tool_use") } });
     else if (e.type === "user") {
       const results = Array.isArray(e.message?.content) ? e.message.content.filter((b: any) => b.type === "tool_result") : [];
       // What a finished subagent reported about itself, so its card can show how long it took and how much it did.
       const r = e.toolUseResult && typeof e.toolUseResult === "object" && e.toolUseResult.agentId ? e.toolUseResult : null;
-      const tool_use_result = r ? { status: r.status, agentType: r.agentType, totalDurationMs: r.totalDurationMs, totalTokens: r.totalTokens, totalToolUseCount: r.totalToolUseCount } : undefined;
+      const tool_use_result = r ? { status: r.status, agentId: r.agentId, agentType: r.agentType, totalDurationMs: r.totalDurationMs, totalTokens: r.totalTokens, totalToolUseCount: r.totalToolUseCount } : undefined;
       if (results.length) out.push({ type: "user", timestamp: e.timestamp, tool_use_result, message: { content: results.map((b: any) => ({ ...b, content: Array.isArray(b.content) ? b.content.map((c: any) => ({ text: String(c.text || "").slice(0, 4000) })) : String(b.content ?? "").slice(0, 4000) })) } });
       else {
-        const text = promptText(e.message?.content);
+        const raw = typeof e.message?.content === "string" ? e.message.content : Array.isArray(e.message?.content) ? String(e.message.content[0]?.text || "") : "";
+        const update = /^<relay_update title="([^"]*)">/.exec(raw);
+        if (update) out.push({ type: "relay-note", text: update[1] });
+        // Claude Code tells itself when a background command ends. The user never typed that.
+        const text = raw.startsWith("<task-notification>") ? "" : promptText(e.message?.content);
         if (text) out.push({ type: "prompt", text, images: pastedImages(e.message?.content) });
       }
     }
@@ -1995,10 +2143,13 @@ ipcMain.handle("agent:history", (_e, taskId: string, conv?: string) => {
   const key = conv || taskId;
   const id = sessionFor(task, key);
   const fork = task.forks?.[key];
-  if (fork?.mode === "native" && id) return readTranscript(task.cwd, id, undefined, { cutAt: fork.at }).slice(-600);
+  // Background agents outlive the turn, so the tab is told which ones are still going.
+  const background = [...(agents.get(key)?.background || [])];
+  const working = background.length ? [{ type: "relay-working", tasks: background }] : [];
+  if (fork?.mode === "native" && id) return [...readTranscript(task.cwd, id, undefined, { cutAt: fork.at }).slice(-600), ...working];
   const own = providerFor(task, key) === "cursor" ? readRelayTranscript(key) : id ? readTranscript(task.cwd, id) : [];
-  if (!fork) return own.slice(-600);
-  return [...readForkSnapshot(key), { type: "fork-cut" }, ...own].slice(-600);
+  if (!fork) return [...own.slice(-600), ...working];
+  return [...[...readForkSnapshot(key), { type: "fork-cut" }, ...own].slice(-600), ...working];
 });
 // Starts a new conversation from a reply in another one. What it inherits is copied now, so it survives the parent
 // being closed; nothing runs until its first message (see agent:send).
@@ -2372,7 +2523,8 @@ app.whenReady().then(async () => {
     if (!existsSync(file)) return `${file} does not exist yet. Write the file first.`;
     send("preview:open", { taskId, file });
     return `Opened ${file} in a new tab. It reloads when the file changes.`;
-  }, tabTool);
+  }, tabTool, (key, name, args) => swarms!.tool(key, name, args));
+  startSwarms();
   adblock.start(session.defaultSession);
   registerProtocol();
   createWindow();
@@ -2385,10 +2537,14 @@ ipcMain.handle("time:today", () => {
   const colors = timeProjects();
   return { total: t.total, segs: t.segs.filter((g) => g.k === "you").map((g) => ({ s: g.s, e: g.e, c: colors[g.p]?.color ?? 8 })) };
 });
-app.on("will-quit", () => timeTracker?.stop());
+app.on("will-quit", () => {
+  timeTracker?.stop();
+  swarms?.shutdown();
+});
 app.on("window-all-closed", () => {
   timeTracker?.stop();
   for (const p of ptys.values()) p.kill();
   for (const conv of [...agents.keys()]) stopAgent(conv);
+  swarms?.shutdown();
   app.quit();
 });

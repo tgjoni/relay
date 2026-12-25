@@ -69,6 +69,13 @@ contextBridge.exposeInMainWorld("relay", {
     onEvent: on("agent:event"),
     onStatus: on("agent:status"),
   },
+  swarm: {
+    list: () => ipcRenderer.invoke("swarm:list"),
+    builds: (p: any) => ipcRenderer.invoke("swarm:builds", p),
+    do: (act: string, id: string, a?: string, b?: string | number) => ipcRenderer.invoke("swarm:do", act, id, a, b),
+    onState: on("swarm:state"),
+    onGoto: on("swarm:goto"),
+  },
   bookmarks: {
     state: (slot: string) => ipcRenderer.invoke("bookmarks:state", slot),
     save: (slot: string, p: { title?: string; folderId?: string; folderName?: string; pin?: boolean }) => ipcRenderer.invoke("bookmarks:save", slot, p),

@@ -3,6 +3,7 @@ import { Task, View, esc, PREVIEW_ICON, previewable, previewUrl, requestPreview 
 import type { Pick } from "./browser";
 import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDiagrams, requestZoom } from "../artifacts";
 import { SubCard, Sub } from "./agents-card";
+import { CrewPanel, onSwarmChange, projectSwarm, swarmActive } from "./crew";
 
 export type AgentStatus = "idle" | "running" | "needs-you";
 type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup; forkAt?: string; cursorTurns?: number; fork?: ForkInfo; draft?: string };
@@ -89,12 +90,15 @@ export const onAgentChange = (cb: () => void) => {
   return () => void listeners.delete(cb);
 };
 const emit = () => listeners.forEach((f) => f());
+onSwarmChange(emit);
 // Sessions are keyed by conversation: the project id for its first Claude tab, a tab-specific id for the rest.
 const ofTask = (taskId: string) => [...sessions.values()].filter((s) => s.task.id === taskId);
 export const convStatus = (conv: string): AgentStatus => sessions.get(conv)?.status || "idle";
 // A project shows the most urgent state among its conversations.
 export const agentStatus = (taskId: string): AgentStatus => {
   const all = ofTask(taskId);
+  const workers = projectSwarm(taskId);
+  if (workers) return workers;
   return all.some((s) => s.status === "running") ? "running" : all.some((s) => s.status === "needs-you") ? "needs-you" : "idle";
 };
 // ---- usage for the top bar: the plan's limit windows (account wide) and the project's latest session ----
@@ -244,7 +248,25 @@ function md(src: string): string {
 }
 const isRow = (l: string) => l.includes("|") && l.trim() !== "";
 // Markdown images become a placeholder that linkFiles points at the real file once it knows the project folder.
-const inline = (s: string) => esc(s).replace(/!\[([^\]]*)\]\(\s*([^)\s]+)\s*\)/g, (_m, alt, p) => `<img class="md-img" alt="${alt}" data-p="${p}">`).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<i>$2</i>");
+// Code and web addresses are set aside while the rest is formatted, so a * or _ inside them stays as it is.
+function inline(s: string): string {
+  const kept: string[] = [];
+  const keep = (html: string) => `\u0000${kept.push(html) - 1}\u0000`;
+  return esc(s.replace(/\u0000/g, ""))
+    .replace(/!\[([^\]]*)\]\(\s*([^)\s]+)\s*\)/g, (_m, alt, p) => `<img class="md-img" alt="${alt}" data-p="${p}">`)
+    .replace(/`([^`]+)`/g, (_m, code) => keep(`<code>${code}</code>`))
+    .replace(/\[([^\[\]]+)\]\(\s*(https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\s*\)/g, (_m, label, url) => `${keep(`<span class="flink" role="link" tabindex="0" data-url="${url}" title="${url}">`)}${label}</span>`)
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<i>$2</i>")
+    .replace(/\u0000(\d+)\u0000/g, (_m, n) => kept[Number(n)]);
+}
+// A web link in a reply or a worker's report opens in Relay's own browser.
+for (const type of ["click", "keydown"] as const)
+  document.addEventListener(type, (e) => {
+    const url = (e.target as Element).closest?.<HTMLElement>(".flink[data-url]")?.dataset.url;
+    if (!url || (e instanceof KeyboardEvent && e.key !== "Enter")) return;
+    document.dispatchEvent(new CustomEvent("relay:openurl", { detail: url }));
+  });
 // Your message as a bubble, with the time and what Claude could see as plain text underneath.
 // While Claude works on it, the footer becomes the live status instead of recolouring the whole card.
 function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?: boolean }) {
@@ -476,7 +498,11 @@ function finishSub(sub: Sub, block: any, meta: any, at?: number) {
   const launched = meta?.status === "async_launched" || (sub.background && !meta?.totalDurationMs && !block.is_error);
   if (meta?.totalToolUseCount != null) sub.tools = Math.max(sub.tools, Number(meta.totalToolUseCount));
   if (meta?.totalTokens) sub.tokens = Number(meta.totalTokens);
-  if (launched) return sub.card.update();
+  if (launched) {
+    sub.background = true;
+    sub.taskId ||= meta?.agentId;
+    return sub.card.update();
+  }
   if (sub.status === "running") {
     sub.status = block.is_error || meta?.status === "failed" ? "failed" : "completed";
     sub.ended = meta?.totalDurationMs ? sub.started + Number(meta.totalDurationMs) : at || Date.now();
@@ -486,6 +512,17 @@ function finishSub(sub: Sub, block: any, meta: any, at?: number) {
 }
 // Events from inside a subagent, and Claude Code's task reports about it. Returns true when the event belonged to a subagent.
 function subEvent(s: Session, ev: any): boolean {
+  if (ev.type === "relay-task-end") {
+    // From a replayed transcript: how a background agent ended.
+    const sub = s.subs.get(ev.toolUseId);
+    if (sub) {
+      sub.status = ev.status === "completed" ? "completed" : ev.status === "failed" ? "failed" : "stopped";
+      sub.ended = evAt(ev);
+      sub.summary = ev.summary;
+      sub.card.update();
+    }
+    return true;
+  }
   if (ev.type === "system" && ev.task_type === "local_agent" && ev.subtype === "task_started" && ev.tool_use_id) s.subByTask.set(ev.task_id, ev.tool_use_id);
   if (ev.type === "system" && ev.task_id && s.subByTask.has(ev.task_id)) {
     const sub = s.subs.get(s.subByTask.get(ev.task_id)!);
@@ -671,6 +708,7 @@ function append(conv: string, ev: any) {
       const sub = s.subs.get(block.tool_use_id);
       if (sub) {
         finishSub(sub, block, ev.tool_use_result, evAt(ev));
+        if (sub.taskId) s.subByTask.set(sub.taskId, sub.id);
         continue;
       }
       const d = s.pending.get(block.tool_use_id);
@@ -707,6 +745,12 @@ function append(conv: string, ev: any) {
       s.forkAt = `turn:${s.cursorTurns}`;
     }
     forkRow(s, el);
+  } else if (ev.type === "relay-note") {
+    endGroup(s);
+    const el = document.createElement("div");
+    el.className = "crew-note";
+    el.textContent = ev.text;
+    add(el);
   } else if (ev.type === "fork-cut") {
     forkRow(s);
     s.cursorTurns = 0;
@@ -725,10 +769,38 @@ function append(conv: string, ev: any) {
 }
 relay.agent.onEvent(({ taskId, conv, ev }: any) => {
   if (typeof conv === "string" && conv.startsWith("cmp-")) return cmpEvent(conv, ev);
+  if (ev?.type === "relay-gone") {
+    const s = sessions.get(conv || taskId);
+    if (s) (settleWork(s, false), emit());
+    return;
+  }
   if (ev?.type === "rate_limit_event" && ev.rate_limit_info) notePlan(ev.rate_limit_info);
   append(conv || taskId, ev);
+  const s = ev?.type === "relay-note" ? sessions.get(conv || taskId) : undefined;
+  if (s && !s.thinking) {
+    // Relay woke the agent about its workers, so show that a turn is starting.
+    s.thinking = Object.assign(document.createElement("div"), { className: "thinking", textContent: "Thinking" });
+    s.transcript.insertBefore(s.thinking, s.queueEl);
+  }
   if (ev?.type === "rate_limit_event") emit();
 });
+// Marks what can no longer be running: everything once Claude Code is gone, or only what the turn itself was waiting for.
+function settleWork(s: Session, keepBackground: boolean) {
+  for (const x of s.subs.values()) if (x.status === "running" && !(keepBackground && inBackground(s, x))) {
+    x.status = "stopped";
+    x.ended = Date.now();
+    x.card.update();
+  }
+  for (const t of s.tasks.values()) if (t.status === "running" && !(keepBackground && (t.background || t.type !== "local_agent"))) {
+    t.status = "stopped";
+    t.ended = Date.now();
+  }
+}
+// An agent started by a background agent belongs to it, not to the turn.
+function inBackground(s: Session, x: Sub): boolean {
+  for (let y: Sub | undefined = x; y; y = y.parent ? s.subs.get(y.parent) : undefined) if (y.background) return true;
+  return false;
+}
 relay.agent.onStatus(({ taskId, conv, status }: any) => {
   const s = sessions.get(conv || taskId);
   if (!s) return;
@@ -741,17 +813,9 @@ relay.agent.onStatus(({ taskId, conv, status }: any) => {
   }
   if (status !== "running") endGroup(s);
   if (status !== "running") {
-    // Claude Code has exited, so nothing it was tracking is still going (processes it left behind are listed separately).
+    // Only the turn is over. Background agents and commands go on, and Claude Code reports each one when it ends.
     s.live.clear();
-    for (const x of s.subs.values()) if (x.status === "running") {
-      x.status = "stopped";
-      x.ended = Date.now();
-      x.card.update();
-    }
-    for (const t of s.tasks.values()) if (t.status === "running") {
-      t.status = "stopped";
-      t.ended = Date.now();
-    }
+    settleWork(s, true);
     clearInterval(s.activeTimer);
     s.activeEl?.classList.remove("active");
     s.activeEl = undefined;
@@ -908,6 +972,8 @@ const compareModels = (): string[] => {
   } catch {}
   return ["opus", "cursor:gpt-5.3-codex"];
 };
+// Answers: every model answers the message, read only. Builds: every model builds it in its own copy of the project.
+const compareBuilds = () => localStorage.getItem("relay.compareMode") === "builds";
 const setCompareModels = (ids: string[]) => localStorage.setItem("relay.compareModels", JSON.stringify(ids.slice(0, COMPARE_MAX)));
 type CmpCol = { key: string; model: string; el: HTMLElement; tab?: HTMLElement; segs: string[]; live: string; steps: string[]; started: number; ended?: number; status: "running" | "done" | "error" | "stopped"; meta: string; question: string; block: CmpBlock };
 type CmpBlock = { el: HTMLElement; cols: CmpCol[]; task: Task; timer: any; question: string; onContinue: (c: CmpCol) => void };
@@ -1061,6 +1127,7 @@ export class AgentTab implements View {
   private procs: Proc[] = [];
   private procTimer: any;
   private offAgentChange: () => void;
+  private crew!: CrewPanel;
   private cmpOn = false;
   private cmpKeys = new Set<string>();
   private cmpPickEl!: HTMLElement;
@@ -1094,7 +1161,7 @@ export class AgentTab implements View {
         <div class="cfoot">
           <button type="button" class="chip cbranch" title="Switch git branch" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="6" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.6c0 2.4-3 2.2-7 3.6"/></svg><span class="cbranch-name"></span><svg class="ico chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6l4 4 4-4"/></svg></button>
           <label class="chip switch" title="Let the agent read and use the open browser tab"><input type="checkbox" class="attach" checked><span class="track"></span><span class="sw-label">Browser</span></label>
-          <button type="button" class="chip ccmp" title="Ask several models side by side, read only">${COMPARE_ICON}<span class="ccmp-name">Compare</span><span class="ccmp-n"></span></button>
+          <button type="button" class="chip ccmp" title="Several models side by side: their answers, or a build each">${COMPARE_ICON}<span class="ccmp-name">Compare</span><span class="ccmp-n"></span></button>
           <span class="grow"></span>
           <button type="button" class="chip cact" title="What the agent has running: tools, subagents, background shells and processes"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8h3l2-5 3 10 2-5h3"/></svg><span class="cact-n"></span></button>
           <span class="cspin" hidden title="Working"></span>
@@ -1248,6 +1315,12 @@ export class AgentTab implements View {
       }
       const b = (e.target as Element).closest<HTMLButtonElement>("button[data-act]");
       if (!b) return;
+      if (b.dataset.act === "mode") {
+        localStorage.setItem("relay.compareMode", b.dataset.v!);
+        this.renderPick();
+        this.sync();
+        return;
+      }
       if (b.dataset.act === "off") this.setCompare(false);
       this.togglePick(false);
       this.input.focus();
@@ -1272,6 +1345,21 @@ export class AgentTab implements View {
       } else items.push({ label: "Plan limits appear here once Claude reports them", value: "" });
       document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: e.currentTarget, items } }));
     };
+    this.crew = new CrewPanel(this.conv, (text) => {
+      this.input.value = text;
+      this.grow();
+      this.input.focus();
+      this.input.setSelectionRange(text.length, text.length);
+    });
+    this.el.insertBefore(this.crew.el, this.el.querySelector("form"));
+    // The panel takes its height from the chat. Someone reading the last reply keeps it in view.
+    let was = 0;
+    new ResizeObserver(() => {
+      const grew = this.crew.el.offsetHeight - was;
+      was = this.crew.el.offsetHeight;
+      const tr = session(this.task, this.conv).transcript;
+      if (grew > 0 && tr.scrollHeight - tr.scrollTop - tr.clientHeight < grew + 60) tr.scrollTop = tr.scrollHeight;
+    }).observe(this.crew.el);
     this.offAgentChange = onAgentChange(() => this.sync());
     this.mount();
   }
@@ -1378,12 +1466,13 @@ export class AgentTab implements View {
   }
   // The frame is drawn once so the search box keeps its text and focus; the list under it redraws as you type or tick.
   private renderPick() {
+    const builds = compareBuilds();
     this.cmpPickEl.innerHTML =
-      `<div class="cmp-ptitle">Ask several models <span>read only</span></div>` +
+      `<div class="cmp-ptitle">Compare<div class="cmp-view"><button type="button" data-act="mode" data-v="answers" class="${builds ? "" : "on"}">Answers</button><button type="button" data-act="mode" data-v="builds" class="${builds ? "on" : ""}">Builds</button></div></div>` +
       `<div class="cmp-chosen"></div>` +
       `<input class="cmp-q" type="search" placeholder="Search models, for example gpt, grok, opus" spellcheck="false" autocomplete="off">` +
       `<div class="cmp-pcols"></div>` +
-      `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage.</div>` +
+      `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. ${builds ? "Each model builds your request in its own copy of the project. You see the results side by side and keep one. Nothing is committed until you say so. Three builds use about three times as much of your plan." : "Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage."}</div>` +
       `<div class="cmp-pacts"><button type="button" data-act="off">Turn off</button><span class="grow"></span><button type="button" class="cmp-done" data-act="done">Done</button></div>`;
     this.renderPickList();
     if (!cursorAll.length) loadCursorModels().then(() => !this.cmpPickEl.hidden && this.renderPickList());
@@ -1426,6 +1515,14 @@ export class AgentTab implements View {
     const s = session(this.task, this.conv);
     s.transcript.querySelector(".agent-empty")?.remove();
     userMsg(s, item.text, item.images, { browser: !!item.slot });
+    if (compareBuilds()) {
+      this.setCompare(false);
+      s.transcript.scrollTop = s.transcript.scrollHeight;
+      relay.swarm.builds({ taskId: this.task.id, conv: this.conv, text: item.text, models: ids.map((m) => ({ provider: providerOf(m), model: bareModel(m), label: modelLabel(m) })), browserSlot: item.slot, context: item.context, images: item.images?.map((i) => i.path) }).then((r: any) => {
+        if (!r?.ok) append(this.conv, { type: "error", text: r?.error || "Could not start" });
+      });
+      return;
+    }
     const runId = Math.random().toString(36).slice(2, 10);
     const el = document.createElement("div");
     el.className = "cmp-block";
@@ -1581,8 +1678,8 @@ export class AgentTab implements View {
     const [, name, arg] = m;
     if (["clear", "reset", "new"].includes(name)) {
       const s = session(this.task, this.conv);
-      if (s.status === "running") {
-        append(this.conv, { type: "error", text: "Stop the agent before clearing this conversation." });
+      if (s.status === "running" || swarmActive(this.conv)) {
+        append(this.conv, { type: "error", text: s.status === "running" ? "Stop the agent before clearing this conversation." : "Workers report to this conversation. Commit or discard their work before clearing it." });
         return true;
       }
       relay.agent.reset(this.task.id, this.conv);
@@ -1712,8 +1809,9 @@ export class AgentTab implements View {
     }
     if (s.status !== "running") forkRow(s);
     refreshForkChips(this.task.id);
-    // Anything the replay left open was cut off when that run ended.
-    if (s.status !== "running") for (const x of s.subs.values()) if (x.status === "running") {
+    // Anything the replay left open was cut off when that run ended, except background agents that are still going.
+    const going = new Set<string>(events.find((e) => e.type === "relay-working")?.tasks || []);
+    if (s.status !== "running") for (const x of s.subs.values()) if (x.status === "running" && !(x.taskId && going.has(x.taskId))) {
       x.status = "stopped";
       x.ended ||= x.started;
       x.card.update();
@@ -1787,8 +1885,10 @@ export class AgentTab implements View {
     const n = compareModels().length;
     const ccmp = this.el.querySelector<HTMLElement>(".ccmp")!;
     ccmp.classList.toggle("on", this.cmpOn);
-    ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? String(n) : "";
-    if (this.cmpOn && !this.selection) this.input.placeholder = `Ask ${n} models, read only`;
+    ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? (compareBuilds() ? `${n} builds` : String(n)) : "";
+    const crewSays = this.crew?.placeholder();
+    if (this.cmpOn && !this.selection) this.input.placeholder = compareBuilds() ? `Have ${n} models build it` : `Ask ${n} models, read only`;
+    else if (crewSays && !this.selection) this.input.placeholder = crewSays;
     else if (!this.selection && s.seed?.startsWith("<side_by_side_answers>")) this.input.placeholder = "Ask about the answers above";
     // Context size and plan limits come from Claude Code; Cursor does not report them.
     this.el.querySelector<HTMLElement>(".cctx")!.hidden = providerOf(pick) === "cursor";
@@ -1900,6 +2000,10 @@ export class AgentTab implements View {
   focus() {
     this.input.focus();
   }
+  // Brings the open question or approval forward with the keyboard on it.
+  focusNeed() {
+    if (!this.crew.focus()) this.input.focus();
+  }
   title() {
     // Later conversations are named by their first message so the tabs can be told apart.
     const s = sessions.get(this.conv);
@@ -1908,6 +2012,7 @@ export class AgentTab implements View {
   }
   dispose() {
     this.offAgentChange();
+    this.crew.dispose();
     clearInterval(this.procTimer);
     this.toggleProcs(false);
     this.togglePick(false);
@@ -1918,7 +2023,8 @@ export class AgentTab implements View {
     }
     document.removeEventListener("selectionchange", this.onSelectSoon);
     clearTimeout(this.selTimer);
-    if (this.conv === this.task.id) return;
+    // Workers keep going when their conversation's tab is closed; Needs you brings it back.
+    if (this.conv === this.task.id || swarmActive(this.conv)) return;
     // Closing an extra conversation's tab ends it.
     relay.agent.cancel(this.task.id, this.conv);
     const taskId = this.task.id;

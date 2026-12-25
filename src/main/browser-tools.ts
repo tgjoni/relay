@@ -236,9 +236,14 @@ async function dragTo(wc: Electron.WebContents, a: { x: number; y: number }, b: 
 async function typeInto(wc: Electron.WebContents, value: string, clear: boolean) {
   if (clear) {
     await press(wc, "Cmd+A");
+    // Cmd+A reaches a text field through the app's Edit menu, which acts on the page in front, not on one off screen.
+    if (await wc.executeJavaScript(`(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (e.isContentEditable || /^(INPUT|TEXTAREA|IFRAME)$/.test(e.tagName)); })()`, true).catch(() => false)) wc.selectAll();
     await press(wc, "Backspace");
   }
-  await wc.insertText(value);
+  // Electron's own insertText crashes the page's process when nothing on it has focus, so the text goes through the debugger.
+  attachDebugger(wc);
+  if (wc.debugger.isAttached()) await wc.debugger.sendCommand("Input.insertText", { text: value });
+  else await wc.insertText(value);
   await sleep(60);
 }
 
@@ -274,6 +279,16 @@ function takeDialogs(wc: Electron.WebContents): string[] {
   if (!st || !st.dialogs.length) return [];
   const d = st.dialogs.splice(0);
   return d;
+}
+
+// Chromium ignores clicks and keys until a page has painted once, and a page that loads while its tab or its project is
+// off screen never does. Taking a small picture of it forces that first frame.
+async function painted(wc: Electron.WebContents) {
+  if (!wc.debugger.isAttached() || wc.isLoadingMainFrame()) return;
+  const n = await wc.executeJavaScript("performance.getEntriesByType('paint').length").catch(() => 1);
+  if (n) return;
+  const shot = wc.debugger.sendCommand("Page.captureScreenshot", { format: "jpeg", quality: 1, clip: { x: 0, y: 0, width: 8, height: 8, scale: 1 } }).catch(() => null);
+  await Promise.race([shot, sleep(1500)]);
 }
 
 // ---------- settle and change reporting ----------
@@ -416,6 +431,7 @@ async function screenshot(t: Target): Promise<any[]> {
   const { width, height } = scaled.getSize();
   return [{ type: "text", text: `Screenshot ${width}x${height}, coordinates match browser_click_at. url: ${wc.getURL()}` }, { type: "image", data: scaled.toJPEG(85).toString("base64"), mimeType: "image/jpeg" }];
 }
+const NEEDS_INPUT = new Set(["browser_click", "browser_click_at", "browser_type", "browser_fill", "browser_select", "browser_press", "browser_scroll", "browser_drag", "browser_hover", "browser_upload"]);
 export async function runTool(t: Target, name: string, args: any): Promise<ToolResult> {
   const result = await runAction(t, name, args);
   if (!args?.screenshot || !SHOT_AFTER.has(name) || result.isError || t.view.webContents.isDestroyed()) return result;
@@ -427,6 +443,7 @@ async function runAction(t: Target, name: string, args: any): Promise<ToolResult
   if (wc.isDestroyed()) return err("The tab is closed.");
   args = args || {};
   attachDebugger(wc);
+  if (NEEDS_INPUT.has(name)) await painted(wc);
   try {
     switch (name) {
       case "browser_snapshot": {
@@ -605,7 +622,9 @@ async function runAction(t: Target, name: string, args: any): Promise<ToolResult
 // Local HTTP bridge the MCP subprocess talks to.
 // Tab tools need the pane itself, not one page, so main answers them.
 export const TAB_TOOLS = new Set(["browser_tabs", "browser_new_tab", "browser_switch_tab", "browser_close_tab"]);
-export function startToolServer(resolve: (taskId: string) => Target | null, preview: (taskId: string, file: string) => string, tabs: (taskId: string, name: string, args: any) => Promise<string>): Promise<{ port: number; token: string }> {
+// Tools a worker has for talking to Relay (see swarm-prompts.ts).
+const AGENT_TOOLS = new Set(["report", "note_decision", "ask_lead"]);
+export function startToolServer(resolve: (taskId: string) => Target | null, preview: (taskId: string, file: string) => string, tabs: (taskId: string, name: string, args: any) => Promise<string>, agents: (key: string, name: string, args: any) => Promise<{ text: string; error?: boolean }>): Promise<{ port: number; token: string }> {
   const token = randomBytes(16).toString("hex");
   const server = http.createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/tool") return (res.statusCode = 404, res.end());
@@ -613,8 +632,13 @@ export function startToolServer(resolve: (taskId: string) => Target | null, prev
     req.on("data", (c) => (body += c));
     req.on("end", async () => {
       try {
-        const { token: tk, taskId, name, args } = JSON.parse(body);
+        const { token: tk, taskId, key, name, args } = JSON.parse(body);
         if (tk !== token) return (res.statusCode = 403, res.end());
+        if (/^swarm_/.test(name) || AGENT_TOOLS.has(name)) {
+          const r = await agents(String(key || ""), name, args || {});
+          res.setHeader("content-type", "application/json");
+          return res.end(JSON.stringify(r.error ? err(r.text) : text(r.text)));
+        }
         if (name === "open_preview") {
           res.setHeader("content-type", "application/json");
           const msg = preview(taskId, String(args?.path || ""));
