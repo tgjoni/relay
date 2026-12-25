@@ -53,7 +53,7 @@ contextBridge.exposeInMainWorld("relay", {
   agent: {
     send: (taskId: string, text: string, browserSlot?: string, context?: string, conv?: string, images?: string[], model?: string, provider?: string) => ipcRenderer.invoke("agent:send", { taskId, text, browserSlot, context, conv, images, model, provider }),
     provider: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:provider", taskId, conv),
-    cursorModels: () => ipcRenderer.invoke("agent:cursorModels"),
+    models: (taskId: string) => ipcRenderer.invoke("agent:models", taskId),
     compare: (taskId: string, runId: string, text: string, models: { provider: string; model: string }[], browserSlot?: string, context?: string, images?: string[]) => ipcRenderer.invoke("agent:compare", { taskId, runId, text, models, browserSlot, context, images }),
     commands: (taskId: string, fresh?: boolean) => ipcRenderer.invoke("agent:commands", taskId, fresh),
     procs: (conv: string, taskId?: string) => ipcRenderer.invoke("agent:procs", conv, taskId),

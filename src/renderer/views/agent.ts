@@ -4,6 +4,7 @@ import type { Pick } from "./browser";
 import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDiagrams, requestZoom } from "../artifacts";
 import { SubCard, Sub } from "./agents-card";
 import { CrewPanel, onSwarmChange, projectSwarm, swarmActive } from "./crew";
+import { claudeModels, cursorModels, cursorShort, refreshModels } from "../models";
 
 export type AgentStatus = "idle" | "running" | "needs-you";
 type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup; forkAt?: string; cursorTurns?: number; fork?: ForkInfo; draft?: string };
@@ -18,34 +19,21 @@ type Usage = { ctx: number; window: number; windowKnown: boolean; out: number; c
 // A conversation belongs to one agent for its whole life; picking the other one starts a new conversation.
 export type Provider = "claude" | "cursor";
 export const PROVIDER_LABEL: Record<Provider, string> = { claude: "Claude Code", cursor: "Cursor" };
-const MODELS: { id: string; label: string; provider: Provider }[] = [
-  { id: "", label: "Default", provider: "claude" },
-  { id: "opus", label: "Opus", provider: "claude" },
-  { id: "sonnet", label: "Sonnet", provider: "claude" },
-  { id: "haiku", label: "Haiku", provider: "claude" },
-  { id: "claude-fable-5-1", label: "Fable 5.1", provider: "claude" },
-  { id: "cursor:auto", label: "Auto", provider: "cursor" },
-  { id: "cursor:composer-2.5", label: "Composer 2.5", provider: "cursor" },
-  { id: "cursor:gpt-5.3-codex", label: "Codex 5.3", provider: "cursor" },
-  { id: "cursor:gpt-5.2", label: "GPT-5.2", provider: "cursor" },
-  { id: "cursor:claude-opus-5-5-medium", label: "Opus 5.5 1M", provider: "cursor" },
-  { id: "cursor:claude-sonnet-5-thinking-high", label: "Sonnet 5 Thinking", provider: "cursor" },
-  { id: "cursor:grok-4.7-high", label: "Grok 4.7", provider: "cursor" },
-];
 export const providerOf = (id: string): Provider => (id.startsWith("cursor:") ? "cursor" : "claude");
 export const bareModel = (id: string) => id.replace(/^cursor:/, "");
 const defaultModel = (p: Provider) => (p === "cursor" ? "cursor:auto" : "");
-// Every model the Cursor account offers, fetched once from the CLI; the short list above is what the menus show first.
-let cursorAll: { id: string; label: string }[] = [];
-let cursorAllLoad: Promise<void> | null = null;
-const loadCursorModels = () =>
-  (cursorAllLoad ||= relay.agent.cursorModels().then((l: { id: string; label: string }[]) => {
-    cursorAll = Array.isArray(l) ? l : [];
-    if (!cursorAll.length) cursorAllLoad = null;
-  }, () => void (cursorAllLoad = null)));
+// The lists are live (see ../models): the main rows are what the menus show first, all rows are what a search covers.
+type ModelPick = { id: string; label: string };
+const asCursor = (m: ModelPick): ModelPick => ({ id: `cursor:${m.id}`, label: m.label });
+const mainModels = (p: Provider): ModelPick[] => (p === "cursor" ? cursorShort().map(asCursor) : claudeModels().filter((m) => !m.older));
+const allModels = (p: Provider): ModelPick[] => (p === "cursor" ? cursorModels().map(asCursor) : claudeModels());
+const matchModel = (q: string) => {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return (m: ModelPick) => words.every((w) => `${m.label} ${bareModel(m.id)}`.toLowerCase().includes(w));
+};
 const VALID_PICK = /^(cursor:)?[A-Za-z0-9._\[\]=,-]{1,80}$/;
 const modelLabel = (id: string) =>
-  MODELS.find((m) => m.id === id)?.label || (providerOf(id) === "cursor" && cursorAll.find((m) => m.id === bareModel(id))?.label) || bareModel(id);
+  id ? allModels(providerOf(id)).find((m) => m.id === id)?.label || bareModel(id) : "Default";
 // The chip under the composer names the agent too when it is not Claude Code.
 const modelChip = (id: string) => (providerOf(id) === "cursor" ? `Cursor · ${modelLabel(id)}` : modelLabel(id));
 let currentModel = localStorage.getItem("relay.model") || "";
@@ -91,6 +79,7 @@ export const onAgentChange = (cb: () => void) => {
 };
 const emit = () => listeners.forEach((f) => f());
 onSwarmChange(emit);
+document.addEventListener("relay:models", () => emit());
 // Sessions are keyed by conversation: the project id for its first Claude tab, a tab-specific id for the rest.
 const ofTask = (taskId: string) => [...sessions.values()].filter((s) => s.task.id === taskId);
 export const convStatus = (conv: string): AgentStatus => sessions.get(conv)?.status || "idle";
@@ -970,7 +959,8 @@ const compareModels = (): string[] => {
     const v = JSON.parse(localStorage.getItem("relay.compareModels") || "null");
     if (Array.isArray(v)) return [...new Set(v.filter((x) => typeof x === "string" && x && VALID_PICK.test(x)))].slice(0, COMPARE_MAX);
   } catch {}
-  return ["opus", "cursor:gpt-5.3-codex"];
+  const other = cursorShort().find((m) => m.id.startsWith("gpt-")) || cursorShort()[0];
+  return ["opus", ...(other ? [asCursor(other).id] : [])];
 };
 // Answers: every model answers the message, read only. Builds: every model builds it in its own copy of the project.
 const compareBuilds = () => localStorage.getItem("relay.compareMode") === "builds";
@@ -1222,6 +1212,7 @@ export class AgentTab implements View {
     });
     this.input.addEventListener("blur", () => this.closeSlash());
     commandsFor(task.id);
+    refreshModels(task.id);
     this.input.addEventListener("paste", (e) => {
       const files = [...(e.clipboardData?.items || [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean) as File[];
       if (!files.length) return;
@@ -1429,11 +1420,20 @@ export class AgentTab implements View {
   private modelMenu() {
     const s = session(this.task, this.conv);
     const cur = resolveModel(s);
-    const group = (p: Provider) => [
-      { label: PROVIDER_LABEL[p], head: true },
-      ...MODELS.filter((m) => m.provider === p).map((m) => ({ label: m.label, checked: m.id === cur, run: () => this.pickModel(m.id) })),
-    ];
-    document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: this.el.querySelector(".cmodel"), items: [...group("claude"), ...group("cursor")] } }));
+    refreshModels(this.task.id);
+    const group = (p: Provider, list: ModelPick[]) =>
+      list.length ? [{ label: PROVIDER_LABEL[p], head: true }, ...list.map((m) => ({ label: m.label, checked: m.id === cur, run: () => this.pickModel(m.id) }))] : [];
+    // Without a search: the newest models, plus the one in use when it is not among them.
+    const main = (p: Provider): ModelPick[] => {
+      const list = p === "claude" ? [{ id: "", label: "Default" }, ...mainModels(p)] : mainModels(p);
+      return providerOf(cur) === p && !list.some((m) => m.id === cur) ? [...list, { id: cur, label: modelLabel(cur) }] : list;
+    };
+    const items = (q: string) => {
+      if (!q.trim()) return [...group("claude", main("claude")), ...group("cursor", main("cursor"))];
+      const found = [...group("claude", allModels("claude").filter(matchModel(q))), ...group("cursor", allModels("cursor").filter(matchModel(q)).slice(0, 80))];
+      return found.length ? found : [{ label: "No match", head: true }];
+    };
+    document.dispatchEvent(new CustomEvent("relay:menu", { detail: { anchor: this.el.querySelector(".cmodel"), items: items(""), search: { placeholder: "Search all models", items } } }));
   }
   // A conversation that has started stays with its agent; a model from the other agent opens a new conversation using it.
   private pickModel(id: string) {
@@ -1475,27 +1475,29 @@ export class AgentTab implements View {
       `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. ${builds ? "Each model builds your request in its own copy of the project. You see the results side by side and keep one. Nothing is committed until you say so. Three builds use about three times as much of your plan." : "Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage."}</div>` +
       `<div class="cmp-pacts"><button type="button" data-act="off">Turn off</button><span class="grow"></span><button type="button" class="cmp-done" data-act="done">Done</button></div>`;
     this.renderPickList();
-    if (!cursorAll.length) loadCursorModels().then(() => !this.cmpPickEl.hidden && this.renderPickList());
+    refreshModels(this.task.id).then(() => !this.cmpPickEl.hidden && this.renderPickList());
     requestAnimationFrame(() => this.cmpPickEl.querySelector<HTMLInputElement>(".cmp-q")?.focus());
   }
   private renderPickList() {
     const ids = compareModels();
     const full = ids.length >= COMPARE_MAX;
     const q = (this.cmpPickEl.querySelector<HTMLInputElement>(".cmp-q")?.value || "").trim().toLowerCase();
-    const words = q.split(/\s+/).filter(Boolean);
-    const hit = (m: { id: string; label: string }) => words.every((w) => `${m.label} ${bareModel(m.id)}`.toLowerCase().includes(w));
+    const hit = matchModel(q);
     const row = (m: { id: string; label: string }) => {
       const on = ids.includes(m.id);
       const off = !on && full;
       return `<label class="cmp-opt${off ? " off" : ""}"><input type="checkbox" value="${esc(m.id)}"${on ? " checked" : ""}${off ? " disabled" : ""}><span>${esc(m.label)}</span></label>`;
     };
-    const claude = MODELS.filter((m) => m.provider === "claude" && m.id).filter(hit);
-    // Without a search the Cursor side is the short list plus anything already picked; a search covers every model.
-    const short = MODELS.filter((m) => m.provider === "cursor");
-    const all = cursorAll.map((m) => ({ id: `cursor:${m.id}`, label: m.label }));
-    const picked = ids.filter((x) => providerOf(x) === "cursor" && !short.some((m) => m.id === x)).map((x) => ({ id: x, label: modelLabel(x) }));
-    const cursor = words.length ? [...short, ...all.filter((m) => !short.some((s) => s.id === m.id))].filter(hit) : [...short, ...picked];
-    const more = !words.length && all.length > short.length ? `<div class="cmp-more">Search to see all ${all.length} Cursor models</div>` : "";
+    // Without a search each side is its newest models plus anything already picked; a search covers every model.
+    const side = (p: Provider): ModelPick[] => {
+      if (q) return allModels(p).filter(hit);
+      const list = mainModels(p);
+      return [...list, ...ids.filter((x) => providerOf(x) === p && !list.some((m) => m.id === x)).map((x) => ({ id: x, label: modelLabel(x) }))];
+    };
+    const claude = side("claude");
+    const cursor = side("cursor");
+    const total = allModels("cursor").length;
+    const more = !q && total > cursor.length ? `<div class="cmp-more">Search to see all ${total} Cursor models</div>` : "";
     const none = `<div class="cmp-none">No match</div>`;
     this.cmpPickEl.querySelector(".cmp-pcols")!.innerHTML =
       `<div><div class="cmp-ph">${PROVIDER_LABEL.claude}</div>${claude.map(row).join("") || none}</div>` +
@@ -1698,12 +1700,19 @@ export class AgentTab implements View {
       const want = arg.trim();
       if (!want) this.modelMenu();
       else {
-        const s = session(this.task, this.conv);
-        const hit = MODELS.find((x) => x.id === want.toLowerCase() || bareModel(x.id) === want.toLowerCase() || x.label.toLowerCase() === want.toLowerCase());
-        // Any other id goes to the conversation's agent as typed: Cursor and Claude Code both accept ids Relay does not list.
-        const raw = providerOf(resolveModel(s)) === "cursor" && !want.startsWith("cursor:") ? `cursor:${want}` : want;
-        if (hit || /^(cursor:)?[A-Za-z0-9._\[\]=,-]{1,80}$/.test(want)) this.pickModel(hit ? hit.id : raw);
-        else append(this.conv, { type: "error", text: `Unknown model: ${want}` });
+        const conv = this.conv;
+        const find = () => [{ id: "", label: "Default" }, ...allModels("claude"), ...allModels("cursor")].find((x) => x.id === want.toLowerCase() || bareModel(x.id) === want.toLowerCase() || x.label.toLowerCase() === want.toLowerCase());
+        const go = (hit?: ModelPick) => {
+          if (this.conv !== conv) return;
+          // Any other id goes to the conversation's agent as typed: Cursor and Claude Code both accept ids Relay does not list.
+          const raw = providerOf(resolveModel(session(this.task, conv))) === "cursor" && !want.startsWith("cursor:") ? `cursor:${want}` : want;
+          if (hit || VALID_PICK.test(want)) this.pickModel(hit ? hit.id : raw);
+          else append(conv, { type: "error", text: `Unknown model: ${want}` });
+        };
+        // An unknown name may only be new, or the lists may still be loading, so ask once more before taking it as typed.
+        const hit = find();
+        if (hit) go(hit);
+        else refreshModels(this.task.id).then(() => go(find()));
       }
       return true;
     }

@@ -774,6 +774,11 @@ button,.tab,.sw-item,.nav,.pill{transition:background .12s,color .12s,border-col
 .frow .fdir{margin-left:8px;color:var(--mut);font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis}
 .files-empty{padding:16px;color:var(--mut);font-size:12.5px}
 
+.pm-find{height:30px;padding:0 10px;margin:0 0 4px;border:1px solid var(--line);border-radius:8px;background:var(--bg-solid);font-size:12.5px;color:var(--ink)}
+.pm-find:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.pm-find::placeholder{color:var(--mut)}
+.pm-list{display:flex;flex-direction:column;gap:2px;min-width:260px;max-height:min(460px,60vh);overflow-y:auto}
+.pm-list>*{flex:none}
 .pm-head{padding:8px 10px 4px;font-size:11px;color:var(--mut);font-weight:500}
 .pm-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 16px;padding:5px 10px;font-size:12.5px;color:var(--mut)}
 .pm-row .pm-val{color:var(--ink);font-family:var(--mono);font-size:12px}

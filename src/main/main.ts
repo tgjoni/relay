@@ -1231,7 +1231,7 @@ function cursorPluginFor(taskId: string, name = taskId, key = "", tools: unknown
 }
 // Every model the signed in Cursor account offers, from `agent --list-models`, kept for ten minutes.
 let cursorModelCache: { at: number; list: { id: string; label: string }[] } | null = null;
-ipcMain.handle("agent:cursorModels", async () => {
+async function cursorModels(): Promise<{ id: string; label: string }[]> {
   if (cursorModelCache && Date.now() - cursorModelCache.at < 10 * 60 * 1000) return cursorModelCache.list;
   const bin = findCursor();
   if (!bin) return [];
@@ -1239,11 +1239,11 @@ ipcMain.handle("agent:cursorModels", async () => {
   const list: { id: string; label: string }[] = [];
   for (const line of out.split("\n")) {
     const m = /^\s*([A-Za-z0-9._\[\]=,-]+) - (.+?)\s*$/.exec(line.replace(/\u001b\[[0-9;]*m/g, ""));
-    if (m) list.push({ id: m[1], label: m[2].replace(/[\u200b\u200c\u200d]/g, "").replace(/\s+/g, " ").trim() });
+    if (m) list.push({ id: m[1], label: m[2].replace(/[\u200b\u200c\u200d]/g, "").replace(/\((default|current)\)/g, "").replace(/\s+/g, " ").trim() });
   }
   if (list.length) cursorModelCache = { at: Date.now(), list };
   return list;
-});
+}
 // What the agent gets for a message: the text, then the open browser tab, a picked element and pasted images.
 async function buildPrompt(text: string, browserSlot?: string, context?: string, images?: string[], readOnly = false) {
   let prompt = text;
@@ -1938,20 +1938,24 @@ ipcMain.handle("agent:killproc", async (_e, conv: string, pid: number, taskId?: 
 // Every slash command the installed Claude Code offers in this folder (built-ins, skills, plugins, custom commands).
 // The SDK initialize request answers before any model call, so asking costs nothing.
 type SlashCommand = { name: string; description: string; argumentHint: string; aliases?: string[] };
-const commandCache = new Map<string, { at: number; list: SlashCommand[] }>();
-function fetchCommands(cwd: string): Promise<SlashCommand[]> {
+// The same answer lists the models this account can use. "older" marks the ones Claude Code folds away in its own picker.
+type ClaudeModel = { id: string; label: string; older?: boolean };
+type ClaudeInfo = { list: SlashCommand[]; models: ClaudeModel[] };
+const commandCache = new Map<string, { at: number } & ClaudeInfo>();
+const commandLoads = new Map<string, Promise<ClaudeInfo>>();
+function askClaude(cwd: string): Promise<ClaudeInfo> {
   const claudeBin = findClaude();
-  if (!claudeBin || !existsSync(cwd)) return Promise.resolve([]);
+  if (!claudeBin || !existsSync(cwd)) return Promise.resolve({ list: [], models: [] });
   return new Promise((resolve) => {
     const child = spawn(claudeBin, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], { cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "ignore"] });
     let buf = "";
     let done = false;
-    const finish = (list: SlashCommand[]) => {
+    const finish = (list: SlashCommand[], models: ClaudeModel[] = []) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       child.kill();
-      resolve(list);
+      resolve({ list, models });
     };
     const timer = setTimeout(() => finish([]), 15000);
     child.on("error", () => finish([]));
@@ -1966,10 +1970,12 @@ function fetchCommands(cwd: string): Promise<SlashCommand[]> {
           const ev = JSON.parse(line);
           if (ev.type !== "control_response" || ev.response?.request_id !== "relay-commands") continue;
           const raw: any[] = ev.response?.response?.commands || [];
+          const models: any[] = ev.response?.response?.models || [];
           finish(
             raw
               .filter((c) => c?.name && !String(c.name).startsWith("__") && !/^\((removed)\)|^Renamed to/i.test(String(c.description || "")) && c.name !== "workflow-launch-exec")
               .map((c) => ({ name: String(c.name), description: String(c.description || ""), argumentHint: String(c.argumentHint || ""), aliases: Array.isArray(c.aliases) ? c.aliases.map(String) : undefined })),
+            models.filter((m) => m?.value && m.value !== "default").map((m) => ({ id: String(m.value), label: String(m.displayName || m.value), ...(m.overflow ? { older: true } : {}) })),
           );
         } catch {}
       }
@@ -1978,14 +1984,26 @@ function fetchCommands(cwd: string): Promise<SlashCommand[]> {
     child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "relay-commands", request: { subtype: "initialize" } }) + "\n");
   });
 }
-ipcMain.handle("agent:commands", async (_e, taskId: string, fresh?: boolean) => {
+async function claudeInfo(taskId: string, fresh?: boolean): Promise<ClaudeInfo> {
   const task = state.tasks.find((t) => t.id === taskId);
-  if (!task) return [];
+  if (!task) return { list: [], models: [] };
   const hit = commandCache.get(task.cwd);
-  if (hit && !fresh && Date.now() - hit.at < 5 * 60 * 1000) return hit.list;
-  const list = await fetchCommands(task.cwd);
-  if (list.length) commandCache.set(task.cwd, { at: Date.now(), list });
-  return list.length ? list : hit?.list || [];
+  if (hit && !fresh && Date.now() - hit.at < 5 * 60 * 1000) return hit;
+  // Commands and models are asked for together when a tab opens; one process answers both.
+  let load = commandLoads.get(task.cwd);
+  if (!load) {
+    load = askClaude(task.cwd).finally(() => commandLoads.delete(task.cwd));
+    commandLoads.set(task.cwd, load);
+  }
+  const got = await load;
+  if (got.list.length) commandCache.set(task.cwd, { at: Date.now(), ...got });
+  return got.list.length ? got : hit || got;
+}
+ipcMain.handle("agent:commands", async (_e, taskId: string, fresh?: boolean) => (await claudeInfo(taskId, fresh)).list);
+// Every model both agents offer right now, for the model menu and the Compare picker.
+ipcMain.handle("agent:models", async (_e, taskId: string) => {
+  const [claude, cursor] = await Promise.all([claudeInfo(taskId), cursorModels()]);
+  return { claude: claude.models, cursor };
 });
 ipcMain.handle("agent:savepaste", async (_e, dataUrl: string) => {
   const m = /^data:image\/(png|jpe?g|gif|webp);base64,(.+)$/.exec(String(dataUrl));

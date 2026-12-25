@@ -1847,10 +1847,40 @@ function closePopMenu() {
   setOverlay(false);
 }
 document.addEventListener("relay:menu", (e) => {
-  const { anchor, items } = (e as CustomEvent).detail as { anchor: HTMLElement; items: { label: string; run?: () => void; value?: string; checked?: boolean; head?: boolean; meter?: number; tone?: "warn" | "hot"; note?: boolean }[] };
+  type Item = { label: string; run?: () => void; value?: string; checked?: boolean; head?: boolean; meter?: number; tone?: "warn" | "hot"; note?: boolean };
+  const { anchor, items, search } = (e as CustomEvent).detail as { anchor: HTMLElement; items: Item[]; search?: { placeholder: string; items: (q: string) => Item[] } };
   if (!popMenu.hidden) return closePopMenu();
   popMenu.innerHTML = "";
-  for (const it of items) {
+  popMenu.style.width = popMenu.style.minHeight = "";
+  // With a search box the rows sit in their own scroller and are drawn again as you type.
+  let list: HTMLElement = popMenu;
+  let find: HTMLInputElement | undefined;
+  if (search) {
+    find = document.createElement("input");
+    find.type = "search";
+    find.className = "pm-find";
+    find.placeholder = search.placeholder;
+    find.spellcheck = false;
+    list = document.createElement("div");
+    list.className = "pm-list";
+    popMenu.append(find, list);
+    find.oninput = () => {
+      list.innerHTML = "";
+      search.items(find!.value).forEach(addRow);
+      list.scrollTop = 0;
+    };
+    popMenu.onkeydown = (k) => {
+      if (k.isComposing) return;
+      const rows = [...list.querySelectorAll("button")];
+      const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+      if (k.key === "ArrowDown") rows[Math.min(at + 1, rows.length - 1)]?.focus();
+      else if (k.key === "ArrowUp") (at > 0 ? rows[at - 1] : find!).focus();
+      else if (k.key === "Enter" && k.target === find) rows[0]?.click();
+      else return;
+      k.preventDefault();
+    };
+  } else popMenu.onkeydown = null;
+  function addRow(it: Item) {
     if (it.head || it.value !== undefined || it.meter !== undefined) {
       const row = document.createElement("div");
       row.className = it.head ? "pm-head" : it.note ? "pm-row pm-note" : "pm-row";
@@ -1871,8 +1901,8 @@ document.addEventListener("relay:menu", (e) => {
         m.appendChild(f);
         row.appendChild(m);
       }
-      popMenu.appendChild(row);
-      continue;
+      list.appendChild(row);
+      return;
     }
     const b = document.createElement("button");
     b.type = "button";
@@ -1886,8 +1916,9 @@ document.addEventListener("relay:menu", (e) => {
       closePopMenu();
       it.run?.();
     };
-    popMenu.appendChild(b);
+    list.appendChild(b);
   }
+  items.forEach(addRow);
   const r = anchor.getBoundingClientRect();
   popMenu.style.left = `${Math.max(8, r.left)}px`;
   // From the composer at the bottom of the window it opens upward; from the top bar, downward.
@@ -1901,8 +1932,14 @@ document.addEventListener("relay:menu", (e) => {
   popMenu.hidden = false;
   // Keep the menu on screen when its anchor sits near the right edge.
   popMenu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - popMenu.offsetWidth - 8))}px`;
+  // Hold the size so the search box does not move while the rows change.
+  if (search) {
+    popMenu.style.width = `${popMenu.offsetWidth}px`;
+    popMenu.style.minHeight = `${popMenu.offsetHeight}px`;
+  }
   setOverlay(true);
-  (popMenu.querySelector("button") as HTMLButtonElement | null)?.focus();
+  if (find) find.focus();
+  else (popMenu.querySelector("button") as HTMLButtonElement | null)?.focus();
 });
 window.addEventListener("focus", refreshBranch);
 onAgentChange(refreshBranch);
