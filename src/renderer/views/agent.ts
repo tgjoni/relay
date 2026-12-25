@@ -4,10 +4,12 @@ import type { Pick } from "./browser";
 import { imagePaths, showImages, collectDirs, mermaidBlock, svgBlock, hydrateDiagrams, requestZoom } from "../artifacts";
 import { SubCard, Sub } from "./agents-card";
 import { CrewPanel, onSwarmChange, projectSwarm, swarmActive } from "./crew";
+import { Ask, AskCard, askRecord } from "./ask";
+import { readAsk } from "../../main/ask";
 import { claudeModels, cursorModels, cursorShort, refreshModels } from "../models";
 
 export type AgentStatus = "idle" | "running" | "needs-you";
-type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup; forkAt?: string; cursorTurns?: number; fork?: ForkInfo; draft?: string };
+type Session = { conv: string; title?: string; transcript: HTMLElement; status: AgentStatus; lastAt?: number; pending: Map<string, HTMLDetailsElement>; inputs: WeakMap<HTMLDetailsElement, any>; shown: Map<string, HTMLImageElement>; dirs: Set<string>; thinking?: HTMLElement; task: Task; sent: string[]; loaded?: boolean; provider?: Provider; seed?: string; queue: Queued[]; queueEl: HTMLElement; paused: boolean; activeEl?: HTMLElement; activeTimer?: any; usage?: Usage; model?: string; tasks: Map<string, BgTask>; live: Map<string, { label: string; started: number }>; subs: Map<string, Sub>; subByTask: Map<string, string>; card?: SubCard; stream?: { el: HTMLElement; text: string; raf?: number }; group?: StepGroup; forkAt?: string; cursorTurns?: number; fork?: ForkInfo; draft?: string; ask?: Ask & { el: HTMLElement } };
 // A conversation started from a reply in another one: the parent conversation, the reply and what the parent was called.
 type ForkInfo = { from: string; at: string; parentTitle: string; parentProvider?: Provider };
 type ForkRecord = ForkInfo & { conv: string; title?: string };
@@ -460,6 +462,12 @@ function handBack(raw: string): string {
 const evAt = (ev: any) => (ev.timestamp && Date.parse(ev.timestamp)) || Date.now();
 // Claude Code housekeeping that is not work the user cares about.
 const HIDDEN_TOOLS = new Set(["ToolSearch"]);
+// Questions asked with ask_user show as a card above the composer (views/ask.ts) until the user's next message.
+const ASK_TOOL = "mcp__relay__ask_user";
+function closeAsk(s: Session) {
+  s.ask?.el.classList.remove("open");
+  s.ask = undefined;
+}
 // Which step group a tool row belongs to, so its result lands in the right one.
 const groupOf = new WeakMap<HTMLElement, StepGroup>();
 function endGroup(s: Session, at?: number) {
@@ -662,6 +670,16 @@ function append(conv: string, ev: any) {
       } else if (block.type === "tool_use" && AGENT_TOOLS.has(block.name)) {
         endGroup(s, evAt(ev));
         spawnSub(s, block, undefined, evAt(ev), add);
+      } else if (block.type === "tool_use" && block.name === ASK_TOOL && !ev.parent_tool_use_id) {
+        const questions = readAsk(block.input);
+        // A call with nothing usable is turned down by the tool, and the agent asks again.
+        if (!questions.length) continue;
+        endGroup(s, evAt(ev));
+        closeAsk(s);
+        // The record of what was asked. It is hidden while the card above the composer shows the same questions.
+        const el = askRecord(questions);
+        add(el);
+        s.ask = { id: block.id, questions, el };
       } else if (block.type === "tool_use" && HIDDEN_TOOLS.has(block.name)) {
         continue;
       } else if (block.type === "tool_use") {
@@ -698,6 +716,11 @@ function append(conv: string, ev: any) {
       if (sub) {
         finishSub(sub, block, ev.tool_use_result, evAt(ev));
         if (sub.taskId) s.subByTask.set(sub.taskId, sub.id);
+        continue;
+      }
+      if (s.ask && s.ask.id === block.tool_use_id && block.is_error) {
+        s.ask.el.remove();
+        s.ask = undefined;
         continue;
       }
       const d = s.pending.get(block.tool_use_id);
@@ -905,6 +928,7 @@ function lineageBar(s: Session) {
 
 function dispatch(s: Session, item: Omit<Queued, "el">) {
   s.paused = false;
+  closeAsk(s);
   s.transcript.querySelector(".agent-empty")?.remove();
   clearInterval(s.activeTimer);
   s.activeEl?.classList.remove("active");
@@ -1118,6 +1142,7 @@ export class AgentTab implements View {
   private procTimer: any;
   private offAgentChange: () => void;
   private crew!: CrewPanel;
+  private asks!: AskCard;
   private cmpOn = false;
   private cmpKeys = new Set<string>();
   private cmpPickEl!: HTMLElement;
@@ -1343,14 +1368,25 @@ export class AgentTab implements View {
       this.input.setSelectionRange(text.length, text.length);
     });
     this.el.insertBefore(this.crew.el, this.el.querySelector("form"));
-    // The panel takes its height from the chat. Someone reading the last reply keeps it in view.
-    let was = 0;
-    new ResizeObserver(() => {
-      const grew = this.crew.el.offsetHeight - was;
-      was = this.crew.el.offsetHeight;
-      const tr = session(this.task, this.conv).transcript;
-      if (grew > 0 && tr.scrollHeight - tr.scrollTop - tr.clientHeight < grew + 60) tr.scrollTop = tr.scrollHeight;
-    }).observe(this.crew.el);
+    this.asks = new AskCard(
+      (text) => {
+        const s = session(this.task, this.conv);
+        s.status === "running" ? enqueue(s, { text }) : dispatch(s, { text });
+        this.input.focus();
+      },
+      () => this.input.focus(),
+    );
+    this.el.insertBefore(this.asks.el, this.el.querySelector("form"));
+    // Both panels take their height from the chat. Someone reading the last reply keeps it in view.
+    for (const el of [this.crew.el, this.asks.el]) {
+      let was = 0;
+      new ResizeObserver(() => {
+        const grew = el.offsetHeight - was;
+        was = el.offsetHeight;
+        const tr = session(this.task, this.conv).transcript;
+        if (grew > 0 && tr.scrollHeight - tr.scrollTop - tr.clientHeight < grew + 60) tr.scrollTop = tr.scrollHeight;
+      }).observe(el);
+    }
     this.offAgentChange = onAgentChange(() => this.sync());
     this.mount();
   }
@@ -1808,6 +1844,7 @@ export class AgentTab implements View {
         forkRow(s);
         s.card = undefined;
         endGroup(s);
+        closeAsk(s);
         userMsg(s, ev.text, ev.images?.map((f: string) => ({ path: f, url: `file://${encodeURI(f)}` })));
         s.sent.push(ev.text);
         if (own) s.title ||= titleOf(ev.text);
@@ -1895,7 +1932,15 @@ export class AgentTab implements View {
     const ccmp = this.el.querySelector<HTMLElement>(".ccmp")!;
     ccmp.classList.toggle("on", this.cmpOn);
     ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? (compareBuilds() ? `${n} builds` : String(n)) : "";
-    const crewSays = this.crew?.placeholder();
+    // The agent's own questions wait for its turn to end, and step aside while workers have something to ask.
+    const ask = !running && !swarmActive(this.conv) ? s.ask : undefined;
+    const fresh = !!ask && !this.asks?.shown;
+    this.asks?.show(ask ? { id: ask.id, questions: ask.questions } : null);
+    // The record in the conversation hides only while the card really shows the same questions.
+    s.ask?.el.classList.toggle("open", !!ask && !!this.asks);
+    // Someone waiting in an empty composer gets the keyboard on the card, so a number key answers.
+    if (fresh && document.activeElement === this.input && !this.input.value) this.asks?.focus();
+    const crewSays = this.crew?.placeholder() || (ask ? "Or answer in your own words" : null);
     if (this.cmpOn && !this.selection) this.input.placeholder = compareBuilds() ? `Have ${n} models build it` : `Ask ${n} models, read only`;
     else if (crewSays && !this.selection) this.input.placeholder = crewSays;
     else if (!this.selection && s.seed?.startsWith("<side_by_side_answers>")) this.input.placeholder = "Ask about the answers above";
@@ -2011,7 +2056,7 @@ export class AgentTab implements View {
   }
   // Brings the open question or approval forward with the keyboard on it.
   focusNeed() {
-    if (!this.crew.focus()) this.input.focus();
+    if (!this.crew.focus() && !this.asks.focus()) this.input.focus();
   }
   title() {
     // Later conversations are named by their first message so the tabs can be told apart.

@@ -1,5 +1,6 @@
 // Tools Claude can call to act inside Relay's own browser tab. Exposed to the Claude Code CLI over MCP.
 import { WebContentsView } from "electron";
+import { readAsk } from "./ask";
 import * as http from "node:http";
 import { randomBytes } from "node:crypto";
 
@@ -638,6 +639,11 @@ export function startToolServer(resolve: (taskId: string) => Target | null, prev
           const r = await agents(String(key || ""), name, args || {});
           res.setHeader("content-type", "application/json");
           return res.end(JSON.stringify(r.error ? err(r.text) : text(r.text)));
+        }
+        if (name === "ask_user") {
+          res.setHeader("content-type", "application/json");
+          const n = readAsk(args).length;
+          return res.end(JSON.stringify(n ? text(`The user can see ${n === 1 ? "the question" : `the ${n} questions`}. End your turn now without repeating ${n === 1 ? "it" : "them"}; the answers arrive as their next message.`) : err("Give at least one question with two to four options.")));
         }
         if (name === "open_preview") {
           res.setHeader("content-type", "application/json");

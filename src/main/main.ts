@@ -10,6 +10,7 @@ import { inspectScript } from "./inspect";
 import { createAdblock } from "./adblock";
 import { previewResponse, previewable } from "./preview";
 import { startToolServer, TOOL_DEFS, Target } from "./browser-tools";
+import { ASK_PROMPT, ASK_TOOL } from "./ask";
 import { sendToTv, listTvs, forgetTv, addTvByIp } from "./tv";
 import { buildHandoff } from "./handoff";
 import { createSwarms, Swarms } from "./swarm";
@@ -1206,7 +1207,8 @@ const RELAY_PROMPT =
       "ALWAYS OPEN IT: after every create or edit of a design file, call open_preview with its path. It opens in a tab, or focuses the tab already showing it, and updates live. " +
       "For other deliverables (a document or a single page) call open_preview with the .md or .html file the same way. " +
       "This chat renders a fenced mermaid code block as a diagram and shows any image file (png, jpg, gif, webp, svg) you write or mention by path as a thumbnail, so for diagrams write mermaid, for a simple SVG put the markup in a fenced svg code block and it is drawn right there, and for logos, charts and other pictures save an image file and state its full path in your reply. Never tell the user that this chat cannot show images or SVG. " +
-      "Never use Playwright, Puppeteer, Chrome extensions, curl to fetch the page, or open any other browser, and never say you cannot access the browser. Ask the user to log in only if the page shows a login screen.";
+      "Never use Playwright, Puppeteer, Chrome extensions, curl to fetch the page, or open any other browser, and never say you cannot access the browser. Ask the user to log in only if the page shows a login screen. " +
+      ASK_PROMPT;
 // Relay's own MCP server for a project: browser tools and open_preview, talking back to this app over the tool bridge.
 // key tells the bridge which agent is calling, for the swarm tools; tools replaces the browser tools (see swarm.ts).
 function relayMcpServer(taskId: string, key = "", tools: unknown[] = TOOL_DEFS) {
@@ -1327,7 +1329,7 @@ async function sendToAgent({ taskId, text, browserSlot, context, conv: convIn, i
   if (toolBridge) {
     const canSwarm = !!swarms;
     const mcpConfig = path.join(stateDir, `mcp-${conv}.json`);
-    writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { relay: canSwarm ? relayMcpServer(taskId, swarms!.leadKey(taskId, conv), [...TOOL_DEFS, ...swarms!.leadTools])! : relayMcpServer(taskId)! } }), { mode: 0o600 });
+    writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { relay: canSwarm ? relayMcpServer(taskId, swarms!.leadKey(taskId, conv), [...TOOL_DEFS, ASK_TOOL, ...swarms!.leadTools])! : relayMcpServer(taskId, "", [...TOOL_DEFS, ASK_TOOL])! } }), { mode: 0o600 });
     if (canSwarm) args.push("--settings", swarms!.leadSettings(conv));
     // Not strict: the user's own MCP servers (~/.claude.json, project .mcp.json, claude.ai connectors) load alongside relay.
     args.push("--mcp-config", mcpConfig);
@@ -1554,7 +1556,7 @@ function startCursorTurn(task: Task, conv: string, text: string, prompt: string,
   if (opts.readOnly) args.push("--mode", "ask");
   else {
     args.push("--force", "--approve-mcps");
-    const plugin = cursorPluginFor(taskId);
+    const plugin = cursorPluginFor(taskId, taskId, "", [...TOOL_DEFS, ASK_TOOL]);
     if (plugin) args.push("--plugin-dir", plugin);
   }
   if (model) args.push("--model", model);

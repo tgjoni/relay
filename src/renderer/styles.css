@@ -967,6 +967,53 @@ button,.tab,.sw-item,.nav,.pill{transition:background .12s,color .12s,border-col
 .sb-result.msg{font-size:12.5px;line-height:1.55}
 .usage .uempty{color:var(--mut);font-size:12px}
 
+/* ---- questions an agent asks with ask_user: the card above the composer (views/ask.ts) ---- */
+.askc{flex:0 1 auto;min-height:0;max-height:62vh;display:flex;flex-direction:column;width:min(calc(100% - 20px),780px);margin:0 auto 8px;container-type:inline-size}
+.askc .askc-card{min-height:0;border:1px solid var(--need);border-radius:var(--r-lg);background:var(--panel-solid);overflow-x:hidden;overflow-y:auto;outline:none}
+.askc .askc-card:focus-visible{box-shadow:0 0 0 1px var(--need)}
+.askc .askc-head{display:flex;align-items:center;gap:10px;padding:11px 16px;font-size:12.5px;color:var(--mut)}
+.askc .askc-head>b{color:var(--ink);font-weight:600;font-size:13.5px}
+.askc .askc-card.one .askc-head{align-items:flex-start;padding:13px 16px 12px}
+.askc .askc-card.one .askc-head .crew-dot{margin-top:7px}
+.askc .askc-card.one .askc-t b{font-size:14.5px;line-height:22px}
+.askc .askc-pips{display:flex;gap:4px}
+.askc .askc-pips i{width:16px;height:3px;border-radius:2px;background:var(--line-2)}
+.askc .askc-pips i.on{background:var(--need)}
+.askc .askc-pips i.ok{background:var(--ok)}
+.askc .askc-q{display:block;width:100%;border-top:1px solid var(--line);text-align:left}
+.askc button.askc-q,.askc .askc-qh{display:flex;align-items:flex-start;gap:10px;padding:10px 16px}
+.askc button.askc-q:hover{background:var(--hover)}
+.askc .askc-n{width:20px;height:20px;border-radius:50%;border:1px solid var(--line-2);font-size:11px;line-height:1;color:var(--mut);display:flex;align-items:center;justify-content:center;flex:none;margin-top:1px}
+.askc .askc-n.on{border-color:var(--need);color:var(--need)}
+.askc .askc-n.ok{border-color:transparent;background:var(--ok);color:var(--panel-solid)}
+.askc .askc-n svg{width:11px;height:11px}
+.askc .askc-t{flex:1;min-width:0;display:block;line-height:1.45;overflow-wrap:anywhere}
+.askc .askc-t b{display:block;font-weight:600;color:var(--ink)}
+.askc .askc-t small{display:block;font-size:12.5px;color:var(--mut)}
+.askc .askc-q.todo .askc-t b{font-weight:500;color:var(--mut)}
+.askc .askc-link{font-size:12px;color:var(--acc);white-space:nowrap;flex:none;margin-top:1px}
+.askc .askc-opt{display:flex;align-items:flex-start;gap:12px;width:100%;padding:8px 16px 8px 46px;text-align:left;line-height:1.4}
+.askc .askc-card.one .askc-opt{padding:10px 16px;border-top:1px solid var(--line)}
+.askc button.askc-opt:hover{background:var(--hover)}
+.askc .askc-opt.sel{background:var(--acc-soft)}
+.askc .askc-opt>span:not(.crew-pick){flex:1;min-width:0;overflow-wrap:anywhere}
+.askc .askc-opt b{font-weight:500;display:block}
+.askc .askc-opt small{font-size:12.5px;color:var(--mut)}
+.askc .askc-opt kbd{margin-top:1px;width:22px;height:22px;border-radius:6px;border:1px solid var(--line-2);display:flex;align-items:center;justify-content:center;flex:none}
+.askc .askc-opt.sel kbd{border-color:var(--acc);color:var(--acc)}
+.askc .askc-opt.sel .crew-pick{background:none}
+.askc .askc-q.open{padding-bottom:4px}
+.askc .askc-own{flex:1;min-width:0;resize:none;max-height:120px;padding:6px 10px;border:1px solid var(--acc);border-radius:var(--r);background:var(--bg-solid);line-height:1.45;outline:none}
+.askc .askc-foot{position:sticky;bottom:0;background:var(--panel-solid);display:flex;align-items:center;gap:10px;padding:9px 12px 9px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--mut)}
+.askc .askc-keys{display:flex;gap:12px;min-width:0;overflow:hidden;white-space:nowrap}
+.askc .askc-keys b{font-family:var(--mono);font-size:11px;font-weight:500;color:var(--ink);margin-right:5px}
+@container (max-width:420px){.askc .askc-keys{display:none}}
+/* The questions as they stay in the conversation. Hidden while the card above the composer shows them. */
+.transcript .ask-log{font-size:12.5px;line-height:1.5;color:var(--mut);border-left:2px solid var(--line-2);padding:1px 0 1px 12px;max-width:760px}
+.transcript .ask-log.open{display:none}
+.transcript .ask-log ol{margin:2px 0 0 18px}
+.transcript .ask-log li b{font-weight:500;color:var(--ink);margin-right:8px}
+
 /* ---- workers: the dock, questions and approvals above the composer (views/crew.ts) ---- */
 .crew{flex:0 1 auto;min-height:0;max-height:62vh;overflow-y:auto;width:min(calc(100% - 20px),780px);margin:0 auto 8px;display:flex;flex-direction:column;gap:8px;container-type:inline-size}
 .crew:has(.crew-grid){width:min(calc(100% - 20px),1100px)}
