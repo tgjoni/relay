@@ -1828,6 +1828,9 @@ function startSwarms() {
 ipcMain.handle("swarm:list", () => swarms?.views() || []);
 ipcMain.handle("swarm:builds", async (_e, { taskId, conv, text, models, browserSlot, context, images }: { taskId: string; conv: string; text: string; models: { provider: string; model: string; label?: string }[]; browserSlot?: string; context?: string; images?: string[] }) =>
   swarms ? swarms.builds(taskId, conv, text, await buildPrompt(text, browserSlot, context, images, true), models) : { ok: false, error: "Relay is still starting." });
+// The question goes to every model as the user typed it: no page context, attachments or wording of Relay's around it.
+ipcMain.handle("swarm:panel", async (_e, { taskId, conv, text, models }: { taskId: string; conv: string; text: string; models: { provider: string; model: string; label?: string }[] }) =>
+  swarms ? swarms.panel(taskId, conv, String(text || ""), Array.isArray(models) ? models : []) : { ok: false, error: "Relay is still starting." });
 // The user's own clicks. Committing, merging and pushing happen nowhere else.
 ipcMain.handle("swarm:do", (_e, act: string, id: string, a?: string, b?: string | number) => {
   if (!swarms) return;

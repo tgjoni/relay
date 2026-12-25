@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld("relay", {
   swarm: {
     list: () => ipcRenderer.invoke("swarm:list"),
     builds: (p: any) => ipcRenderer.invoke("swarm:builds", p),
+    panel: (p: any) => ipcRenderer.invoke("swarm:panel", p),
     do: (act: string, id: string, a?: string, b?: string | number) => ipcRenderer.invoke("swarm:do", act, id, a, b),
     onState: on("swarm:state"),
     onGoto: on("swarm:goto"),

@@ -109,7 +109,8 @@ export class CrewPanel {
     if (s.asks.length) return "Or answer in your own words";
     if (s.approval) return "Or ask for changes first";
     if (choosing(s)) return "Or mix them: say what to take from which";
-    return running(s) && s.kind !== "builds" ? "Add something, or leave it running" : null;
+    // A panel takes nothing from the composer: what is typed goes to the conversation's own agent.
+    return running(s) && s.kind !== "builds" && !s.panel ? "Add something, or leave it running" : null;
   }
   private async act(act: string, a: string) {
     const s = swarmOf(this.conv);
@@ -177,6 +178,7 @@ export class CrewPanel {
   private html(s: SwarmView): string {
     const err = this.error ? `<div class="crew-err">${esc(this.error)}</div>` : "";
     if (s.kind === "builds" && !s.approval && !s.done) return this.builds(s) + err;
+    if (s.panel) return this.panel(s) + err + this.workers(s);
     const all = needs();
     const at = all.findIndex((n) => n.conv === this.conv);
     const jump = at >= 0 && all.length > 1 ? `<span class="crew-jump">${at + 1} of ${all.length}<kbd>⌘J</kbd>next</span>` : "";
@@ -218,6 +220,21 @@ export class CrewPanel {
       `<div class="crew-facts">${d.pushed ? line("Pushed") : d.canPush ? line("Not pushed. That needs its own OK.", d.busy ? "" : link("push", "Push")) : ""}</div>${d.error ? `<div class="crew-err">${esc(d.error)}</div>` : ""}</div>`
     );
   }
+  // A research panel: which round it is in, and at the end the page with the summary and every report.
+  private panel(s: SwarmView): string {
+    const p = s.panel!;
+    const asked = `<p>${esc(p.question.length > 220 ? `${p.question.slice(0, 220)}...` : p.question)}</p>`;
+    if (p.stage !== "done") {
+      const title = p.stage === "first" ? "Round 1 of 2: each model researches on its own" : p.stage === "check" ? "Round 2 of 2: each reads the others and checks their sources" : `${esc(p.by || "One of them")}, picked at random, is writing the summary`;
+      return `<div class="crew-card" tabindex="-1"><div class="crew-q">${dot("run")}<div><b>${title}</b>${asked}</div></div><div class="crew-facts">${line("Web only. They cannot read your files, notes or connectors.", "", "soft")}</div></div>`;
+    }
+    const title = p.summarized ? "Research done" : "Research ended without a summary";
+    const fact = p.summarized ? `${esc(p.by || "One of them")} was picked at random to write the summary. Every report is on the page in full.` : p.file ? "The reports that were finished are on the page." : "";
+    return (
+      `<div class="crew-card" tabindex="-1"><div class="crew-q">${dot(p.summarized ? "ok" : "bad")}<div><b>${title}</b>${asked}</div>${p.file ? btn("open", this.busy === "report" ? "Opening" : "Open report", "report", "main") : ""}${btn("close", "Clear", "", "quiet")}</div>` +
+      `${fact ? `<div class="crew-facts">${line(fact)}</div>` : ""}${p.error ? `<div class="crew-err">${esc(p.error)}</div>` : ""}</div>`
+    );
+  }
   private decided(s: SwarmView): string {
     if (!s.decided.length) return "";
     const open = this.showDecided;
@@ -228,15 +245,16 @@ export class CrewPanel {
     const n = running(s);
     const bad = s.workers.filter((w) => w.state === "stuck" || w.state === "failed").length;
     const paused = s.workers.filter((w) => w.state === "paused").length;
-    const summary = [n ? `${n} working` : "", bad ? plural(bad, "problem") : "", paused ? `${paused} paused` : ""].filter(Boolean).join(", ") || (s.kind === "research" ? `${s.workers.filter((w) => w.state === "ready").length} of ${plural(s.workers.length, "research worker")} finished` : s.workers.every((w) => w.state === "ready") ? "All parts ready" : "Nothing running");
+    const summary = [n ? `${n} working` : "", bad ? plural(bad, "problem") : "", paused ? `${paused} paused` : ""].filter(Boolean).join(", ") || (s.panel ? `${s.workers.filter((w) => w.state === "ready" && !w.role).length} of ${plural(s.workers.filter((w) => !w.role).length, "model")} finished` : s.kind === "research" ? `${s.workers.filter((w) => w.state === "ready").length} of ${plural(s.workers.length, "research worker")} finished` : s.workers.every((w) => w.state === "ready") ? "All parts ready" : "Nothing running");
     if (!this.dockOpen(s)) return `<button type="button" class="crew-chip" data-act="dock">${dot(bad ? "bad" : n ? "run" : "ok")}<span>${summary}</span><i class="crew-chev"></i></button>`;
-    const acts = `${n ? btn("stop", "Stop all", "", "quiet") : ""}${s.status === "done" ? btn("close", "Clear", "", "quiet") : btn("close", this.armed === "close" ? "Click again to discard" : "Discard", "", "quiet")}`;
+    // A finished panel has its Clear on the card above.
+    const acts = s.panel && s.status === "done" ? "" : `${n ? btn("stop", "Stop all", "", "quiet") : ""}${s.status === "done" ? btn("close", "Clear", "", "quiet") : btn("close", this.armed === "close" ? "Click again to discard" : "Discard", "", "quiet")}`;
     const left = s.leftOut ? line(`${plural(s.leftOut, "file")} you have not committed ${s.leftOut === 1 ? "is" : "are"} not in the workers' copies`, "", "soft") : "";
     return `<div class="crew-box dock"><div class="crew-dh"><button type="button" class="crew-fold" data-act="dock"><b>${summary}</b><i class="crew-chev open"></i></button><span class="grow"></span>${acts}</div>${left}${s.workers.map((w) => this.row(s, w)).join("")}</div>`;
   }
   private row(s: SwarmView, w: WorkerView): string {
     const reads = s.kind === "research";
-    const [n, label] = reads && READ[w.state] ? READ[w.state]! : STEP[w.state];
+    const [n, label] = s.panel && w.state === "fixing" ? [2, "Checking"] : reads && READ[w.state] ? READ[w.state]! : STEP[w.state];
     const open = this.rows.has(w.id);
     const main = `<button type="button" class="crew-row" data-act="row" data-a="${w.id}" aria-expanded="${open}">${dot(DOT[w.state])}<span class="crew-rt"><b>${esc(w.title)}</b><small>${esc(w.error || w.now)}</small></span><span class="crew-steps">${[1, 2, 3].map((i) => `<i class="${i <= n ? "f" : ""}"></i>`).join("")}<span>${label}</span></span></button>`;
     if (!open) return main;
@@ -246,7 +264,8 @@ export class CrewPanel {
       w.files.length ? link("code", "See code", w.id) : "",
       w.hasPage && w.state === "ready" ? link("open", this.busy === w.id ? "Opening" : "Open", w.id) : "",
       RUNNING.includes(w.state) || w.state === "waiting" ? link("stop", "Stop", w.id) : "",
-      ["stopped", "paused", "failed"].includes(w.state) && s.status === "active" ? link("resume", "Carry on", w.id) : "",
+      s.panel && w.state === "paused" && s.status === "active" ? link("stop", "Leave it out", w.id) : "",
+      ["stopped", "paused", "failed"].includes(w.state) && s.status === "active" && w.role !== "summary" ? link("resume", "Carry on", w.id) : "",
     ].join("");
     return `${main}<div class="crew-more">${part("Task", p(w.task.length > 700 ? `${w.task.slice(0, 700)}...` : w.task))}${part("Lately", RUNNING.includes(w.state) ? w.steps.slice(-4).map(p).join("") : "")}${part("Report", w.report ? (reads ? `<div class="sb-result msg assistant">${SubCard.md(w.report)}</div>` : p(w.report)) : "")}${part("The reviewer found", w.problems.map(p).join(""))}${part("Files", fileList(w.files))}${w.checks.some((c) => !c.ok) ? part("Failed check", w.checks.filter((c) => !c.ok).map((c) => `<pre>${esc(`$ ${c.cmd}\n${(c.output || "").slice(-1200)}`)}</pre>`).join("")) : ""}${acts ? `<div class="crew-links">${acts}</div>` : ""}</div>`;
   }

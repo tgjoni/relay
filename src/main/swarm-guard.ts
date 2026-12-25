@@ -39,6 +39,22 @@ export function readerProfile(stateDir: string, readable: string[]): string {
     `(allow file-read-data ${[...["pastes", "shots"].map((d) => path.join(stateDir, d)), ...readable].map(sub).join(" ")})`,
   ].join("\n");
 }
+// For a panel worker run by the Cursor CLI, which has a shell and file tools that cannot be switched off. It may reach
+// the web and nothing of the user's: the home folder, the project and Relay's folder can be neither read nor written.
+// What stays open is the CLI itself, the login it keeps in the keychain, an empty folder to work in and a settings
+// folder of its own, which is what keeps the user's Cursor connectors (notes, mail and the like) out of reach.
+export function panelProfile(b: { stateDir: string; home: string; root: string; cwd: string; config: string; cli: string[] }): string {
+  const sub = (p: string) => `(subpath ${q(p)})`;
+  const shut = [b.home, b.stateDir, b.root].map(sub).join(" ");
+  return [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-write* ${shut} ${sub(b.cwd)})`,
+    `(deny file-read-data ${shut})`,
+    `(allow file-read-data ${[...b.cli, path.join(b.home, "Library", "Keychains"), path.join(b.home, "Library", "Preferences"), b.cwd, b.config].map(sub).join(" ")})`,
+    `(allow file-write* ${sub(b.config)})`,
+  ].join("\n");
+}
 export const boxed = (profile: string, bin: string, args: string[]): [string, string[]] => ["/usr/bin/sandbox-exec", ["-p", profile, bin, ...args]];
 
 const locks = (stateDir: string) => path.join(stateDir, "swarm", "locks");

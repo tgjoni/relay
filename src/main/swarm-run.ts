@@ -84,21 +84,23 @@ export async function startApp(profile: string, cwd: string, cmd: string, again 
   throw new Error(`It did not start: ${why.trim().slice(0, 300) || "nothing answered on its port within a minute"}`);
 }
 
-export type TurnEvents = { session: (id: string) => void; step: (name: string, input: any) => void; done: (error: string | null, text: string) => void };
+// done: text is everything the turn said, tail only its last message (a Cursor turn's text also holds what it said between tool calls).
+export type TurnEvents = { session: (id: string) => void; step: (name: string, input: any) => void; done: (error: string | null, text: string, tail: string) => void };
 // One Claude Code turn, or one Cursor turn, translated to the same three events. The process ends with the turn; the next one resumes the session.
-export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args: string[]; prompt: string; cwd: string; profile: string; cursorTool: (key: string, args: any) => { name: string; input: any } }, on: TurnEvents): ChildProcess {
+export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args: string[]; prompt: string; cwd: string; profile: string; env?: Record<string, string>; cursorTool: (key: string, args: any) => { name: string; input: any } }, on: TurnEvents): ChildProcess {
   const [bin, args] = boxed(opts.profile, opts.bin, opts.provider === "cursor" ? [...opts.args, "--", opts.prompt] : opts.args);
-  const child = spawn(bin, args, { cwd: opts.cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const child = spawn(bin, args, { cwd: opts.cwd, env: opts.env || { ...process.env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
   child.stdin!.on("error", () => {});
   child.stdin!.end(opts.provider === "cursor" ? "" : opts.prompt);
   let buf = "";
   let err = "";
   let text = "";
+  let tail = "";
   let over = false;
   const finish = (e: string | null) => {
     if (over) return;
     over = true;
-    on.done(e, text);
+    on.done(e, text, tail);
   };
   child.stdout!.on("data", (chunk) => {
     buf += chunk.toString();
@@ -111,7 +113,7 @@ export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args
       if (ev.type === "system" && ev.subtype === "init" && ev.session_id) on.session(ev.session_id);
       else if (ev.type === "assistant") {
         for (const b of ev.message?.content || []) {
-          if (b.type === "text" && b.text?.trim()) text = b.text;
+          if (b.type === "text" && b.text?.trim()) text = tail = b.text;
           else if (b.type === "tool_use") on.step(b.name, b.input);
         }
       } else if (ev.type === "tool_call" && ev.subtype === "started") {

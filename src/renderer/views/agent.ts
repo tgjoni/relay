@@ -987,7 +987,18 @@ const compareModels = (): string[] => {
   return ["opus", ...(other ? [asCursor(other).id] : [])];
 };
 // Answers: every model answers the message, read only. Builds: every model builds it in its own copy of the project.
-const compareBuilds = () => localStorage.getItem("relay.compareMode") === "builds";
+// Research: every model researches it on the web alone, then they check each other and one sums up (swarm-panel.ts).
+type CompareMode = "answers" | "builds" | "research";
+const compareMode = (): CompareMode => {
+  const v = localStorage.getItem("relay.compareMode");
+  return v === "builds" || v === "research" ? v : "answers";
+};
+const compareBuilds = () => compareMode() === "builds";
+const COMPARE_NOTE: Record<CompareMode, string> = {
+  answers: "Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage.",
+  builds: "Each model builds your request in its own copy of the project. You see the results side by side and keep one. Nothing is committed until you say so. Three builds use about three times as much of your plan.",
+  research: "For a decision you do not want to rest on one model. Each one researches your question on the web alone, then reads the others' reports with the names removed and checks their sources. One of them, picked at random, lays out where they agree and where they do not. They get your question word for word and cannot read your files, notes or connectors. It takes a few minutes and several times the usage of one answer.",
+};
 const setCompareModels = (ids: string[]) => localStorage.setItem("relay.compareModels", JSON.stringify(ids.slice(0, COMPARE_MAX)));
 type CmpCol = { key: string; model: string; el: HTMLElement; tab?: HTMLElement; segs: string[]; live: string; steps: string[]; started: number; ended?: number; status: "running" | "done" | "error" | "stopped"; meta: string; question: string; block: CmpBlock };
 type CmpBlock = { el: HTMLElement; cols: CmpCol[]; task: Task; timer: any; question: string; onContinue: (c: CmpCol) => void };
@@ -1502,13 +1513,14 @@ export class AgentTab implements View {
   }
   // The frame is drawn once so the search box keeps its text and focus; the list under it redraws as you type or tick.
   private renderPick() {
-    const builds = compareBuilds();
+    const mode = compareMode();
+    const tab = (v: CompareMode, label: string) => `<button type="button" data-act="mode" data-v="${v}" class="${mode === v ? "on" : ""}">${label}</button>`;
     this.cmpPickEl.innerHTML =
-      `<div class="cmp-ptitle">Compare<div class="cmp-view"><button type="button" data-act="mode" data-v="answers" class="${builds ? "" : "on"}">Answers</button><button type="button" data-act="mode" data-v="builds" class="${builds ? "on" : ""}">Builds</button></div></div>` +
+      `<div class="cmp-ptitle">Compare<div class="cmp-view">${tab("answers", "Answers")}${tab("builds", "Builds")}${tab("research", "Research")}</div></div>` +
       `<div class="cmp-chosen"></div>` +
       `<input class="cmp-q" type="search" placeholder="Search models, for example gpt, grok, opus" spellcheck="false" autocomplete="off">` +
       `<div class="cmp-pcols"></div>` +
-      `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. ${builds ? "Each model builds your request in its own copy of the project. You see the results side by side and keep one. Nothing is committed until you say so. Three builds use about three times as much of your plan." : "Each one answers the same message on its own. They can read files and the page, and cannot edit, run commands or use the browser. Every answer counts against that model's usage."}</div>` +
+      `<div class="cmp-pnote">Pick 2 to ${COMPARE_MAX}. ${COMPARE_NOTE[mode]}</div>` +
       `<div class="cmp-pacts"><button type="button" data-act="off">Turn off</button><span class="grow"></span><button type="button" class="cmp-done" data-act="done">Done</button></div>`;
     this.renderPickList();
     refreshModels(this.task.id).then(() => !this.cmpPickEl.hidden && this.renderPickList());
@@ -1552,7 +1564,17 @@ export class AgentTab implements View {
     }
     const s = session(this.task, this.conv);
     s.transcript.querySelector(".agent-empty")?.remove();
-    userMsg(s, item.text, item.images, { browser: !!item.slot });
+    // Research sends the words alone, so the message does not claim a page or pictures went along.
+    const research = compareMode() === "research";
+    userMsg(s, item.text, research ? undefined : item.images, { browser: !research && !!item.slot });
+    if (research) {
+      this.setCompare(false);
+      s.transcript.scrollTop = s.transcript.scrollHeight;
+      relay.swarm.panel({ taskId: this.task.id, conv: this.conv, text: item.text, models: ids.map((m) => ({ provider: providerOf(m), model: bareModel(m), label: modelLabel(m) })) }).then((r: any) => {
+        if (!r?.ok) append(this.conv, { type: "error", text: r?.error || "Could not start" });
+      });
+      return;
+    }
     if (compareBuilds()) {
       this.setCompare(false);
       s.transcript.scrollTop = s.transcript.scrollHeight;
@@ -1931,7 +1953,7 @@ export class AgentTab implements View {
     const n = compareModels().length;
     const ccmp = this.el.querySelector<HTMLElement>(".ccmp")!;
     ccmp.classList.toggle("on", this.cmpOn);
-    ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? (compareBuilds() ? `${n} builds` : String(n)) : "";
+    ccmp.querySelector(".ccmp-n")!.textContent = this.cmpOn ? (compareMode() === "answers" ? String(n) : `${n} ${compareMode()}`) : "";
     // The agent's own questions wait for its turn to end, and step aside while workers have something to ask.
     const ask = !running && !swarmActive(this.conv) ? s.ask : undefined;
     const fresh = !!ask && !this.asks?.shown;
@@ -1941,7 +1963,7 @@ export class AgentTab implements View {
     // Someone waiting in an empty composer gets the keyboard on the card, so a number key answers.
     if (fresh && document.activeElement === this.input && !this.input.value) this.asks?.focus();
     const crewSays = this.crew?.placeholder() || (ask ? "Or answer in your own words" : null);
-    if (this.cmpOn && !this.selection) this.input.placeholder = compareBuilds() ? `Have ${n} models build it` : `Ask ${n} models, read only`;
+    if (this.cmpOn && !this.selection) this.input.placeholder = compareMode() === "research" ? `Have ${n} models research it and check each other` : compareBuilds() ? `Have ${n} models build it` : `Ask ${n} models, read only`;
     else if (crewSays && !this.selection) this.input.placeholder = crewSays;
     else if (!this.selection && s.seed?.startsWith("<side_by_side_answers>")) this.input.placeholder = "Ask about the answers above";
     // Context size and plan limits come from Claude Code; Cursor does not report them.

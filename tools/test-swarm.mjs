@@ -183,6 +183,128 @@ console.log("research works in a folder without git");
   again.shutdown();
 }
 
+console.log("a research panel");
+{
+  const { createSwarms } = await load("swarm");
+  const panel = await load("swarm-panel");
+  // What a Cursor panel worker can touch, through the real sandbox.
+  const base = path.join(tmp, "panel-box");
+  const at = (...p) => path.join(base, ...p);
+  for (const d of ["home/Library/Keychains", "home/bin", "state", "proj", "cwd", "config"]) mkdirSync(at(d), { recursive: true });
+  for (const f of ["home/notes.txt", "home/bin/tool", "home/Library/Keychains/k", "state/vault", "proj/code.txt"]) writeFileSync(at(f), "x");
+  const profile = guard.panelProfile({ stateDir: at("state"), home: at("home"), root: at("proj"), cwd: at("cwd"), config: at("config"), cli: [at("home/bin")] });
+  const can = (...cmd) => {
+    try { execFileSync(...guard.boxed(profile, cmd[0], cmd.slice(1)), { stdio: "ignore" }); return true; } catch { return false; }
+  };
+  check("a panel worker cannot read the home folder", !can("/bin/cat", at("home/notes.txt")));
+  check("nor the project", !can("/bin/cat", at("proj/code.txt")));
+  check("nor Relay's folder", !can("/bin/cat", at("state/vault")));
+  check("it cannot write to the home folder, the project or its own folder", !can("/usr/bin/touch", at("home/a")) && !can("/usr/bin/touch", at("proj/a")) && !can("/usr/bin/touch", at("cwd/a")));
+  check("it can read its CLI and the keychain", can("/bin/cat", at("home/bin/tool")) && can("/bin/cat", at("home/Library/Keychains/k")));
+  check("it can write its own settings folder and read the system", can("/usr/bin/touch", at("config/a")) && can("/bin/cat", "/etc/hosts"));
+
+  // The installed app keeps its folder inside the home folder, so what a worker may use sits inside what it may not.
+  for (const d of ["home/.relay/swarm/panels/p/cwd", "home/.relay/swarm/panels/p/config"]) mkdirSync(at(d), { recursive: true });
+  for (const f of ["home/.relay/vault", "home/.relay/swarm/panels/p/cwd/seen"]) writeFileSync(at(f), "x");
+  const inner = guard.panelProfile({ stateDir: at("home/.relay"), home: at("home"), root: at("home"), cwd: at("home/.relay/swarm/panels/p/cwd"), config: at("home/.relay/swarm/panels/p/config"), cli: [at("home/bin")] });
+  const canIn = (...cmd) => {
+    try { execFileSync(...guard.boxed(inner, cmd[0], cmd.slice(1)), { stdio: "ignore", cwd: at("home/.relay/swarm/panels/p/cwd") }); return true; } catch { return false; }
+  };
+  check("with Relay's folder inside the home folder it still runs in its own folder", canIn("/bin/cat", "seen") && canIn("/usr/bin/touch", at("home/.relay/swarm/panels/p/config/a")));
+  check("and still cannot read the vault, the home folder or write where it runs", !canIn("/bin/cat", at("home/.relay/vault")) && !canIn("/bin/cat", at("home/notes.txt")) && !canIn("/usr/bin/touch", "made"));
+
+  const env = panel.panelEnv("cursor", { PATH: "/bin", HOME: "/h", GITHUB_TOKEN: "t", AWS_SECRET_ACCESS_KEY: "k", ANTHROPIC_API_KEY: "a", CURSOR_API_KEY: "c" }, { CURSOR_CONFIG_DIR: "/c" });
+  check("a worker's environment carries no secrets of the user's", env.PATH === "/bin" && env.CURSOR_API_KEY === "c" && env.CURSOR_CONFIG_DIR === "/c" && !env.GITHUB_TOKEN && !env.AWS_SECRET_ACCESS_KEY && !env.ANTHROPIC_API_KEY, JSON.stringify(env));
+  const voices = [{ letter: "A", name: "Alpha", first: "alpha-first", check: "alpha-check" }, { letter: "B", name: "Beta", first: "beta-first" }];
+  const cp = panel.checkPrompt(voices[0], [voices[1]]);
+  check("a check shows the other reports without names, and not its own", cp.includes("beta-first") && cp.includes("Report A") && !cp.includes("alpha-first") && !/Alpha|Beta/.test(cp), cp);
+  const page = panel.panelPage({ question: "Q?", at: 0, voices, out: ["Gamma"], summary: "the summary", by: "Beta" });
+  check("the page names every author and keeps each round", /# Report A, Alpha: written alone/.test(page) && /# Report A, Alpha: after reading the others/.test(page) && /# Report B, Beta: written alone/.test(page) && page.includes("alpha-check") && page.includes("the summary") && /Did not finish: Gamma/.test(page) && /written by Beta, picked at random/.test(page), page);
+
+  // The rounds, with a stand-in for the model: it says which round it was asked for, and logs what it was sent.
+  const stateDir = path.join(tmp, "panel-state"), proj = path.join(tmp, "panel-proj"), log = path.join(tmp, "panel-log");
+  for (const d of [stateDir, proj, log]) mkdirSync(d);
+  writeFileSync(path.join(proj, "CLAUDE.md"), "project rules");
+  const fake = path.join(tmp, "fake-panel-model");
+  writeFileSync(fake, `#!${process.execPath}
+const fs = require("fs");
+const a = process.argv.slice(2);
+const model = a[a.indexOf("--model") + 1];
+let text = "";
+process.stdin.on("data", (c) => (text += c)).on("end", () => {
+  const round = text.includes("<question>") ? "summary" : text.includes("<report letter=") ? "check" : "first";
+  fs.appendFileSync(${JSON.stringify(log)} + "/calls.jsonl", JSON.stringify({ model, round, text, cwd: process.cwd(), args: a, env: Object.keys(process.env) }) + "\\n");
+  const out = (o) => console.log(JSON.stringify(o));
+  out({ type: "system", subtype: "init", session_id: "s-" + model });
+  setTimeout(() => {
+    if (model === "bad" || (model === "slow" && round === "first")) return model === "bad" ? out({ type: "result", subtype: "error", is_error: true, result: "no such model" }) : setTimeout(() => {}, 60000);
+    out({ type: "assistant", message: { content: [{ type: "text", text: "I will look into it." }] } });
+    out({ type: "assistant", message: { content: [{ type: "text", text: round + "-from-" + model + " with enough words to be the longer part of the turn" }] } });
+    out({ type: "result", subtype: "success", result: "I will look into it." + round + "-from-" + model + " with enough words to be the longer part of the turn" });
+  }, 250);
+});
+`, { mode: 0o755 });
+  const wakes = [], tabs = [];
+  const host = {
+    stateDir, home: path.join(tmp, "panel-box", "home"), guardScript: "/none", cwd: () => proj, claude: () => fake, cursor: () => null, mcpServer: () => null, cursorPlugin: () => null, cursorTool: () => ({ name: "", input: {} }),
+    leadBusy: () => false, wake: (...x) => wakes.push(x), publish: () => {}, notify: () => {}, capture: async () => null, openTab: (_t, url) => tabs.push(url), closeTabs: () => {},
+  };
+  const until = async (f) => { for (let i = 0; i < 150 && !f(); i++) await new Promise((r) => setTimeout(r, 100)); return !!f(); };
+  const calls = () => (existsSync(path.join(log, "calls.jsonl")) ? readFileSync(path.join(log, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const models = (...ids) => ids.map((m) => ({ provider: "claude", model: m, label: `Label-${m}` }));
+  const sw = createSwarms(host);
+  const of = (conv) => sw.views().find((v) => v.conv === conv);
+
+  check("it needs two models and a question", !(await sw.panel("t", "c0", "Q?", models("m1"))).ok && !(await sw.panel("t", "c0", "  ", models("m1", "m2"))).ok && !sw.busy("c0"));
+  const question = "Which is better, A or B?\nSay why.";
+  check("a panel starts", (await sw.panel("t", "c1", question, models("m1", "m2", "bad"))).ok && of("c1").kind === "research" && of("c1").panel.stage === "first");
+  const refused = await sw.tool(sw.leadKey("t", "c1"), "swarm_research", { title: "x", task: "y" });
+  check("the conversation's agent cannot add to it or steer it", refused.error && /research panel/.test(refused.text) && of("c1").workers.length === 3, refused.text);
+  check("another cannot start in the same conversation", !(await sw.panel("t", "c1", "Q2", models("m1", "m2"))).ok);
+  check("it runs to the end by itself", await until(() => of("c1").status === "done"), JSON.stringify(of("c1")?.panel));
+  const v = of("c1"), all = calls();
+  const first = all.filter((c) => c.round === "first"), second = all.filter((c) => c.round === "check"), sum = all.filter((c) => c.round === "summary");
+  check("every model got the question word for word", first.length === 3 && first.every((c) => c.text === question), JSON.stringify(first.map((c) => c.text)));
+  check("they run in an empty folder, not the project", first.every((c) => c.cwd !== proj && !existsSync(path.join(c.cwd, "CLAUDE.md"))), first[0]?.cwd);
+  check("they get the web and no other tool, and no secrets", first.every((c) => c.args[c.args.indexOf("--tools") + 1] === "WebFetch,WebSearch" && c.args.includes("--strict-mcp-config") && c.args.includes("--safe-mode") && !c.args.includes("--mcp-config")));
+  check("the model that failed is left out and the rest go on", second.length === 2 && !second.some((c) => c.model === "bad"));
+  check("each checks the other's report, not its own, in its own session", second.every((c) => c.text.includes(`first-from-${c.model === "m1" ? "m2" : "m1"}`) && !c.text.includes(`first-from-${c.model}`) && c.args[c.args.indexOf("--resume") + 1] === `s-${c.model}`));
+  check("no report carries its author's name", [...second, ...sum].every((c) => !/Label-/.test(c.text)));
+  check("one summary, from a new session of one of them, with every round in it", sum.length === 1 && ["m1", "m2"].includes(sum[0].model) && !sum[0].args.includes("--resume") && ["first-from-m1", "first-from-m2", "check-from-m1", "check-from-m2", question].every((t) => sum[0].text.includes(t)) && sum[0].args[sum[0].args.indexOf("--tools") + 1] === "");
+  const doc = v.panel.file && existsSync(v.panel.file) ? readFileSync(v.panel.file, "utf8") : "";
+  check("the page has the summary as written and every report", v.panel.summarized && v.panel.by === `Label-${sum[0]?.model}` && doc.includes(`summary-from-${sum[0]?.model}`) && doc.includes("check-from-m1") && doc.includes("first-from-m2") && /Did not finish: Label-bad/.test(doc) && !doc.includes("I will look into it"), doc);
+  check("the page opens and the conversation's agent is never woken", tabs.length === 1 && decodeURIComponent(tabs[0]).endsWith(v.panel.file) && wakes.length === 0, JSON.stringify(tabs));
+  const heard = sw.contextFor("c1", "what do you make of it?");
+  check("the agent hears the outcome once, when the user next writes", heard.includes(v.panel.file) && heard.includes(`summary-from-${sum[0]?.model}`) && sw.contextFor("c1", "and?") === "");
+  await sw.close(v.id);
+  check("clearing it keeps the page and removes the workers' folders", existsSync(v.panel.file) && !existsSync(first[0].cwd) && sw.views().length === 0);
+
+  check("with one model left there is nothing to check against", (await sw.panel("t", "c2", "Q?", models("m1", "bad"))).ok && (await until(() => of("c2").status === "done")) && !of("c2").panel.summarized && /Only one model/.test(of("c2").panel.error) && existsSync(of("c2").panel.file) && calls().filter((c) => c.round !== "first").length === 3, JSON.stringify(of("c2")?.panel));
+  check("with none there is no page", (await sw.panel("t", "c3", "Q?", models("bad", "bad"))).ok && (await until(() => of("c3").status === "done")) && !of("c3").panel.file && /No model finished/.test(of("c3").panel.error));
+  // One model hangs; the user stops it and the rest carry on without it.
+  await sw.panel("t", "c4", "Q?", models("m1", "m2", "slow"));
+  await until(() => of("c4").workers.filter((w) => w.state === "ready").length === 2);
+  check("a slow model holds the round", of("c4").panel.stage === "first");
+  sw.stop(of("c4").id, of("c4").workers.find((w) => w.model === "slow").id);
+  check("stopping it lets the others finish", (await until(() => of("c4").status === "done")) && of("c4").panel.summarized && /Did not finish: Label-slow/.test(readFileSync(of("c4").panel.file, "utf8")));
+  // Stop all, then a restart in the middle of a round.
+  const before = tabs.length;
+  await sw.panel("t", "c5", "Q?", models("m1", "slow"));
+  await until(() => of("c5").workers.some((w) => w.state === "ready"));
+  sw.stop(of("c5").id);
+  check("stop all ends it with what is there and opens nothing", of("c5").status === "done" && /You stopped it/.test(of("c5").panel.error) && existsSync(of("c5").panel.file) && tabs.length === before);
+  await sw.panel("t", "c6", "Q?", models("m1", "slow"));
+  await until(() => of("c6").workers.some((w) => w.state === "ready"));
+  sw.shutdown();
+  const again = createSwarms(host);
+  const c6 = () => again.views().find((x) => x.conv === "c6");
+  await new Promise((r) => setTimeout(r, 1500));
+  check("a restart pauses what was running and waits", c6().status === "active" && c6().panel.stage === "first" && c6().workers.find((w) => w.model === "slow").state === "paused");
+  again.stop(c6().id, c6().workers.find((w) => w.model === "slow").id);
+  check("and ends once the paused one is dropped", (await until(() => c6().status === "done")) && /Only one model/.test(c6().panel.error));
+  again.shutdown();
+}
+
 console.log("cleaning up");
 const patch = path.join(tmp, "patches", "w2.patch");
 const saved = await g.dropCopy(root, w2, { file: patch, from: start });
