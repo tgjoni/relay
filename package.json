@@ -29,7 +29,7 @@
     "@electron/rebuild": "^3.7.1",
     "@types/ws": "^8.18.2",
     "concurrently": "^9.1.0",
-    "electron": "^45.2.1",
+    "electron": "^45.8.2",
     "electronmon": "^2.0.3",
     "esbuild": "^0.28.2",
     "mermaid": "^11.17.2",
