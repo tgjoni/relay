@@ -21,6 +21,7 @@
     "test:markdown": "node tools/test-markdown.mjs",
     "test:handoff": "node tools/test-handoff.mjs",
     "test:swarm": "node tools/test-swarm.mjs",
+    "test:procs": "node tools/test-procs.mjs",
     "eval:fork": "node tools/eval-fork.mjs",
     "e2e:fork": "node esbuild.mjs && node tools/e2e-fork.mjs",
     "dev": "node esbuild.mjs && concurrently -k -n build,app \"node esbuild.mjs --watch\" \"electronmon .\""

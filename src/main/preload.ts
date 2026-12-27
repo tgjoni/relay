@@ -61,6 +61,7 @@ contextBridge.exposeInMainWorld("relay", {
     savePaste: (dataUrl: string) => ipcRenderer.invoke("agent:savepaste", dataUrl),
     cancel: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:cancel", taskId, conv),
     reset: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:reset", taskId, conv),
+    end: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:end", taskId, conv),
     history: (taskId: string, conv?: string) => ipcRenderer.invoke("agent:history", taskId, conv),
     sessions: (taskId: string) => ipcRenderer.invoke("agent:sessions", taskId),
     adopt: (taskId: string, conv: string, sessionId: string) => ipcRenderer.invoke("agent:adopt", taskId, conv, sessionId),

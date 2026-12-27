@@ -2,9 +2,19 @@
 import { execFile, spawn, ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import { boxed } from "./swarm-guard";
+import { endOwnedLater, ownerEnv } from "./procs";
 import type { CheckResult } from "./swarm-types";
 
+// Each process started here gets a mark of its own, so what it started in other process groups ends with it too.
+const marks = new WeakMap<ChildProcess, string>();
+let markCount = 0;
+function marked(env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; claim: (child: ChildProcess) => void } {
+  const key = `run${++markCount}`;
+  return { env: { ...env, ...ownerEnv(key) }, claim: (child) => void marks.set(child, key) };
+}
 export function killTree(child: ChildProcess) {
+  const key = marks.get(child);
+  if (key) endOwnedLater(key).catch(() => {});
   try {
     if (child.pid) process.kill(-child.pid, "SIGTERM");
   } catch {
@@ -19,7 +29,9 @@ export async function runChecks(profile: string, cwd: string, cmds: string[], li
     const t = Date.now();
     const r = await new Promise<{ ok: boolean; output: string }>((resolve) => {
       const [bin, args] = boxed(profile, "/bin/bash", ["-c", cmd]);
-      const child = spawn(bin, args, { cwd, env: { ...process.env, CI: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      const own = marked({ ...process.env, CI: "1" });
+      const child = spawn(bin, args, { cwd, env: own.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      own.claim(child);
       live.add(child);
       let text = "";
       let late = false;
@@ -64,7 +76,9 @@ const answers = (port: number) => new Promise<boolean>((ok) => {
 export async function startApp(profile: string, cwd: string, cmd: string, again = true): Promise<{ child: ChildProcess; url: string }> {
   const port = await freePort();
   const [bin, args] = boxed(profile, "/bin/bash", ["-c", cmd]);
-  const child = spawn(bin, args, { cwd, env: { ...process.env, PORT: String(port), BROWSER: "none" }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  const own = marked({ ...process.env, PORT: String(port), BROWSER: "none" });
+  const child = spawn(bin, args, { cwd, env: own.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  own.claim(child);
   let text = "";
   let gone = false;
   const add = (c: Buffer) => (text = (text + c.toString()).slice(-6000));
@@ -89,7 +103,9 @@ export type TurnEvents = { session: (id: string) => void; step: (name: string, i
 // One Claude Code turn, or one Cursor turn, translated to the same three events. The process ends with the turn; the next one resumes the session.
 export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args: string[]; prompt: string; cwd: string; profile: string; env?: Record<string, string>; cursorTool: (key: string, args: any) => { name: string; input: any } }, on: TurnEvents): ChildProcess {
   const [bin, args] = boxed(opts.profile, opts.bin, opts.provider === "cursor" ? [...opts.args, "--", opts.prompt] : opts.args);
-  const child = spawn(bin, args, { cwd: opts.cwd, env: opts.env || { ...process.env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const own = marked(opts.env || { ...process.env });
+  const child = spawn(bin, args, { cwd: opts.cwd, env: own.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  own.claim(child);
   child.stdin!.on("error", () => {});
   child.stdin!.end(opts.provider === "cursor" ? "" : opts.prompt);
   let buf = "";

@@ -17,6 +17,7 @@ import { createSwarms, Swarms } from "./swarm";
 import { LEAD_PROMPT } from "./swarm-prompts";
 import { boxed } from "./swarm-guard";
 import { createTimeTracker } from "./timetrack";
+import { endAllOwnedSync, endOwned, forgetOwner, ownerEnv, sweepStale } from "./procs";
 import { timePage } from "./time-page";
 import { initLogins, loadLogins, importCsv, loginsFor, loginById, sameSite, fillScript, autofillScript, count as loginCount, encrypted as loginsEncrypted } from "./logins";
 
@@ -79,6 +80,15 @@ function stopAgent(conv: string) {
   a.child.kill();
   // Its background agents and commands went with it.
   send("agent:event", { taskId: agentTask.get(conv) || conv, conv, ev: { type: "relay-gone" } });
+}
+// Ends a conversation for good: its agent and everything the agent started (dev servers, watchers), wherever they ended up.
+// stopAgent alone only drops the agent's process, for when the session carries on (another model, an idle drop, Stop).
+// The list of what to end is taken before the agent goes, while its children still hang off it, and all of this happens
+// at once: a message sent to the conversation straight afterwards starts a new agent that none of it touches.
+function endConversation(conv: string) {
+  endOwned(conv).catch((e) => console.error(`[procs] ${e.message}`));
+  stopAgent(conv);
+  seenProcs.delete(conv);
 }
 
 // Time tracking starts once the app is ready (powerMonitor needs it). Agent status changes feed it from send().
@@ -1062,7 +1072,7 @@ ipcMain.handle("tasks:delete", (_e, taskId: string) => {
     ptys.delete(k);
   }
   for (const [conv, tid] of [...agentTask]) if (tid === taskId) {
-    stopAgent(conv);
+    endConversation(conv);
     agentTask.delete(conv);
   }
   swarms?.closeProject(taskId).catch((e) => console.error(`[swarm] ${e.message}`));
@@ -1359,7 +1369,7 @@ async function sendToAgent({ taskId, text, browserSlot, context, conv: convIn, i
   }
   const box = stamp ? await swarms!.leadBox(conv) : null;
   const [bin, binArgs] = box ? boxed(box, claudeBin, args) : [claudeBin, args];
-  const child = spawn(bin, binArgs, { cwd: task.cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(bin, binArgs, { cwd: task.cwd, env: { ...process.env, ...ownerEnv(conv) }, stdio: ["pipe", "pipe", "pipe"] });
   const agent: Agent = { child, model: wantModel, busy: true, swarm: stamp, wake: !!wake };
   agents.set(conv, agent);
   agentTask.set(conv, taskId);
@@ -1565,7 +1575,7 @@ function startCursorTurn(task: Task, conv: string, text: string, prompt: string,
   // A new Cursor conversation starts with Relay's instructions; resumed ones already have them in their history.
   const full = !opts.readOnly && !resumeId ? `<relay_instructions>\n${RELAY_PROMPT}\n</relay_instructions>\n\n${prompt}` : prompt;
   args.push("--", full);
-  const child = spawn(bin, args, { cwd: task.cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(bin, args, { cwd: task.cwd, env: { ...process.env, ...env, ...ownerEnv(conv) }, stdio: ["ignore", "pipe", "pipe"] });
   const agent: Agent = { child, model, busy: true, provider: "cursor", oneShot: opts.ephemeral };
   agents.set(conv, agent);
   agentTask.set(conv, taskId);
@@ -1693,7 +1703,7 @@ function startClaudeOneShot(task: Task, key: string, prompt: string, model: stri
     "--tools", "Read,Glob,Grep,WebFetch,WebSearch", "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit", "Task",
     "--strict-mcp-config", "--append-system-prompt", READ_ONLY_NOTE];
   if (model) args.push("--model", model);
-  const child = spawn(bin, args, { cwd: task.cwd, env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(bin, args, { cwd: task.cwd, env: { ...process.env, ...ownerEnv(key) }, stdio: ["pipe", "pipe", "pipe"] });
   const agent: Agent = { child, model, busy: true, oneShot: true };
   agents.set(key, agent);
   agentTask.set(key, taskId);
@@ -2039,11 +2049,23 @@ ipcMain.handle("agent:cancel", (_e, taskId: string, conv?: string) => {
     send("agent:status", { taskId: agentTask.get(key) || taskId, conv: key, status: "needs-you" });
   }, 4000);
 });
+// The conversation's tab was closed: its agent and everything it started end, a turn in progress included. The session
+// stays, so opening the conversation again carries on from where it was.
+ipcMain.handle("agent:end", (_e, taskId: string, conv?: string) => {
+  const key = conv || taskId;
+  // Workers report to this conversation, so its agent stays until they are finished or discarded.
+  if (swarms?.busy(key)) return;
+  const wasBusy = !!agents.get(key)?.busy;
+  endConversation(key);
+  if (!wasBusy) return;
+  send("agent:event", { taskId, conv: key, ev: { type: "result", subtype: "stopped", duration_ms: undefined } });
+  send("agent:status", { taskId, conv: key, status: "needs-you" });
+});
 ipcMain.handle("agent:reset", (_e, taskId: string, conv?: string) => {
   const task = state.tasks.find((t) => t.id === taskId);
   // Workers report to this conversation, so it stays until they are finished or discarded.
   if (!task || swarms?.busy(conv || taskId)) return;
-  stopAgent(conv || taskId);
+  endConversation(conv || taskId);
   if (!conv || conv === taskId) delete task.sessionId;
   else if (task.sessions) delete task.sessions[conv];
   if (task.providers) delete task.providers[conv || taskId];
@@ -2548,6 +2570,7 @@ app.whenReady().then(async () => {
     return `Opened ${file} in a new tab. It reloads when the file changes.`;
   }, tabTool, (key, name, args) => swarms!.tool(key, name, args));
   startSwarms();
+  sweepStale(stateDir);
   adblock.start(session.defaultSession);
   registerProtocol();
   createWindow();
@@ -2560,14 +2583,21 @@ ipcMain.handle("time:today", () => {
   const colors = timeProjects();
   return { total: t.total, segs: t.segs.filter((g) => g.k === "you").map((g) => ({ s: g.s, e: g.e, c: colors[g.p]?.color ?? 8 })) };
 });
-app.on("will-quit", () => {
-  timeTracker?.stop();
-  swarms?.shutdown();
-});
-app.on("window-all-closed", () => {
+// Every way out ends here: cmd Q and a log out skip window-all-closed, and closing the last window quits. What the agents
+// started is ended before Relay goes, since nothing can end it afterwards.
+let cleanedUp = false;
+function cleanUp() {
+  if (cleanedUp) return;
+  cleanedUp = true;
   timeTracker?.stop();
   for (const p of ptys.values()) p.kill();
-  for (const conv of [...agents.keys()]) stopAgent(conv);
   swarms?.shutdown();
+  endAllOwnedSync();
+  for (const conv of [...agents.keys()]) stopAgent(conv);
+  forgetOwner(stateDir);
+}
+app.on("will-quit", cleanUp);
+app.on("window-all-closed", () => {
+  cleanUp();
   app.quit();
 });

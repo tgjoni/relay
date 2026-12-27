@@ -566,6 +566,7 @@ function closeTab(tabId: string) {
   const l = leafOfTab(layout!, tabId);
   if (!l) return;
   const i = l.tabs.findIndex((t) => t.id === tabId);
+  views.get(tabId)?.onClose?.();
   disposeView(tabId);
   l.tabs.splice(i, 1);
   if (l.active === tabId) l.active = l.tabs[Math.min(i, l.tabs.length - 1)]?.id || null;

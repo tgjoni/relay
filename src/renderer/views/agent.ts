@@ -2005,6 +2005,12 @@ export class AgentTab implements View {
     if (this.conv === this.task.id) return "Agent";
     return s?.title || (s?.fork ? `Fork of ${s.fork.parentTitle}` : "Agent");
   }
+  // Closing a project's first conversation keeps the conversation (opening it again carries on), but what its agent
+  // left running ends with the tab. An extra conversation ends altogether in dispose.
+  onClose() {
+    if (this.conv !== this.task.id || swarmActive(this.conv)) return;
+    relay.agent.end(this.task.id, this.conv);
+  }
   dispose() {
     this.offAgentChange();
     this.crew.dispose();

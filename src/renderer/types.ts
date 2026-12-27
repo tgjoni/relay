@@ -16,6 +16,8 @@ export interface View {
   address?(): string;
   onShow?(): void;
   onHide?(): void;
+  // The user closed the tab, as opposed to the view being rebuilt (a layout reset) or its project going away.
+  onClose?(): void;
   dispose(): void;
 }
 
