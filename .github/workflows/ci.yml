@@ -44,6 +44,9 @@ jobs:
       - name: Fork handoff redaction tests
         run: npm run test:handoff
 
+      - name: Markdown renderer tests
+        run: npm run test:markdown
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
