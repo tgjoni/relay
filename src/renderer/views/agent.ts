@@ -149,6 +149,13 @@ function session(task: Task, conv: string): Session {
   if (!s) {
     const transcript = document.createElement("div");
     transcript.className = "transcript";
+    // Keep rendered paragraph breaks without pasting Relay's styling into other apps.
+    transcript.addEventListener("copy", (e) => {
+      const text = window.getSelection()?.toString();
+      if (!text || !e.clipboardData) return;
+      e.clipboardData.setData("text/plain", text);
+      e.preventDefault();
+    });
     // Diagrams and inline SVG open full size on click. Image chips handle their own click.
     transcript.addEventListener("click", (e) => {
       const t = e.target as Element;
