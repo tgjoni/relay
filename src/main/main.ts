@@ -2086,7 +2086,7 @@ const SESSION_ID = /^[0-9a-f-]{36}$/i;
 // The prompt as the user typed it: Relay appends the browser tab and the picked element to what it sends.
 function promptText(content: any): string | null {
   const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n") : "";
-  const text = raw.split(/\n\n(?:<(?:browser_tab|selected_element|earlier_conversation|relay_update)[ >]|The user attached (?:an image|images)\. )/)[0].trim();
+  const text = raw.split(/\n\n(?:<(?:browser_tab|selected_element|earlier_conversation|relay_update|side_by_side_answers|earlier_answer)[ >]|The user attached (?:an image|images)\. )/)[0].trim();
   if (!text || /^<(command-|local-command|system-reminder|relay_update)/.test(text) || text.startsWith("Caveat:")) return null;
   return text;
 }
