@@ -159,6 +159,7 @@ function session(task: Task, conv: string): Session {
     // Diagrams and inline SVG open full size on click. Image chips handle their own click.
     transcript.addEventListener("click", (e) => {
       const t = e.target as Element;
+      if (window.getSelection()?.isCollapsed) t.closest(".cmt-quoted")?.classList.toggle("open");
       const svg = t.closest(".diagram svg");
       if (svg) return requestZoom({ node: svg.cloneNode(true) });
       const img = t.closest<HTMLImageElement>(".artifact-img.svg img");
@@ -184,6 +185,61 @@ for (const type of ["click", "keydown"] as const)
     if (!url || (e instanceof KeyboardEvent && e.key !== "Enter")) return;
     document.dispatchEvent(new CustomEvent("relay:openurl", { detail: url }));
   });
+// ---------- quotes and comments: words picked out of the conversation, in the message itself as "> " lines ----------
+// They are part of the prompt's own text, so a queued, replayed, compared or Cursor message carries them the same way.
+const COMMENT_ICON = `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 9.5a2 2 0 01-2 2H7l-3 2.5v-2.5a1.5 1.5 0 01-1.5-1.5V4.5a2 2 0 012-2h7a2 2 0 012 2z"/></svg>`;
+const QUOTE_MAX = 2000;
+const quoteLines = (t: string) => t.trim().split("\n").map((l) => `> ${l}`.trimEnd()).join("\n");
+type Comment = { quote: string; range: Range; el: HTMLElement; ta: HTMLTextAreaElement };
+// What the user typed comes first, so it reads as being about the whole message and not about the last quote.
+const withComments = (text: string, list: Comment[]) =>
+  [text, ...list.flatMap((c) => [quoteLines(c.quote), c.ta.value.trim()])].filter(Boolean).join("\n\n");
+// The commented words stay marked while the comment waits. A highlight paints over the page without touching its
+// elements, so a reply that is still being written can keep redrawing itself.
+const commentMarks = new Highlight() as unknown as Set<Range>;
+CSS.highlights.set("relay-comment", commentMarks as unknown as Highlight);
+// Makes `el` read like `next`, touching only what differs. A reply being written is drawn again on every frame, and
+// replacing it whole would drop the words selected or commented on in it, and break off a drag half way.
+function morph(el: Node, next: Node) {
+  const old = [...el.childNodes];
+  const now = [...next.childNodes];
+  now.forEach((n, i) => {
+    const o = old[i];
+    if (!o) el.appendChild(n);
+    else if (o.isEqualNode(n)) return;
+    else if (o instanceof Text && n instanceof Text && n.data.startsWith(o.data)) o.appendData(n.data.slice(o.length));
+    else if (o instanceof Element && n instanceof Element && o.cloneNode(false).isEqualNode(n.cloneNode(false))) morph(o, n);
+    else (o as ChildNode).replaceWith(n);
+  });
+  for (const o of old.slice(now.length)) o.remove();
+}
+function drawReply(el: HTMLElement, html: string) {
+  const next = document.createElement("template");
+  next.innerHTML = html;
+  morph(el, next.content);
+}
+// Shows a prompt with its quoted lines as quotes. Long ones are cut to a few lines until clicked (see session).
+function fillPrompt(el: HTMLElement, text: string) {
+  const parts: { quote: boolean; lines: string[] }[] = [];
+  for (const line of text.split("\n")) {
+    const quote = /^>( |$)/.test(line);
+    const last = parts[parts.length - 1];
+    if (last && last.quote === quote) last.lines.push(line);
+    else parts.push({ quote, lines: [line] });
+  }
+  for (const p of parts) {
+    if (p.quote) {
+      const q = document.createElement("div");
+      q.className = p === parts[0] ? "cmt-quoted lead" : "cmt-quoted";
+      q.textContent = p.lines.map((l) => l.slice(2)).join("\n");
+      el.append(q);
+    } else {
+      // The quote's own margins stand in for the blank lines around it.
+      const t = parts.length > 1 ? p.lines.join("\n").replace(/^\n+|\n+$/g, "") : p.lines.join("\n");
+      if (t) el.append(t);
+    }
+  }
+}
 // Your message as a bubble, with the time and what Claude could see as plain text underneath.
 // While Claude works on it, the footer becomes the live status instead of recolouring the whole card.
 function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?: boolean }) {
@@ -192,7 +248,7 @@ function userMsg(s: Session, text: string, images?: Pasted[], meta?: { browser?:
   el.className = "msg user";
   const body = document.createElement("div");
   body.className = "ub";
-  body.textContent = text;
+  fillPrompt(body, text);
   el.appendChild(body);
   if (meta) {
     const foot = document.createElement("div");
@@ -494,7 +550,7 @@ function subEvent(s: Session, ev: any): boolean {
 }
 SubCard.md = (t) => md(t);
 // Live text while Claude is still writing. Claude Code sends text_delta events with --include-partial-messages;
-// the finished assistant message then replaces this element.
+// the finished assistant message then takes over this element.
 function streamText(s: Session, ev: any) {
   if (ev.parent_tool_use_id) return;
   const e = ev.event;
@@ -516,8 +572,11 @@ function streamText(s: Session, ev: any) {
       // Diagrams are drawn once the block is complete; an unclosed fence is closed so the rest of the text still renders.
       let t = st.text.replace(/^```(mermaid|svg|xml)/gm, "```text");
       if ((t.match(/^```/gm) || []).length % 2) t += "\n```";
-      st.el.innerHTML = md(t);
-      if (atBottom) tr.scrollTop = tr.scrollHeight;
+      drawReply(st.el, md(t));
+      const sel = window.getSelection();
+      const selecting = !!sel && !sel.isCollapsed && st.el.contains(sel.anchorNode);
+      // Following the reply down would pull the words away from under the pointer.
+      if (atBottom && !selecting) tr.scrollTop = tr.scrollHeight;
     });
   }
 }
@@ -576,17 +635,16 @@ function append(conv: string, ev: any) {
     else if (ev.uuid && !ev.parent_tool_use_id && s.provider !== "cursor" && blocks.some((b) => b.type === "text")) s.forkAt = ev.uuid;
     for (const block of ev.message?.content || []) {
       if (block.type === "text" && block.text.trim()) {
-        if (s.stream) {
-          if (s.stream.raf) cancelAnimationFrame(s.stream.raf);
-          s.stream.el.remove();
-          s.stream = undefined;
-        }
+        const live = s.stream;
+        if (live?.raf) cancelAnimationFrame(live.raf);
+        s.stream = undefined;
         s.card = undefined;
         endGroup(s, evAt(ev));
-        const el = document.createElement("div");
+        // The live text turns into the finished reply in place.
+        const el = live?.el || document.createElement("div");
         el.className = "msg assistant";
-        el.innerHTML = md(block.text);
-        add(el);
+        drawReply(el, md(block.text));
+        if (el.nextSibling !== (s.thinking || s.queueEl)) add(el);
         linkFiles(el, s.task.cwd);
         hydrateDiagrams(el);
         collectDirs(block.text, s.task.cwd, s.dirs);
@@ -776,7 +834,7 @@ function enqueue(s: Session, item: Omit<Queued, "el">) {
   tag.className = "q-tag";
   const body = document.createElement("span");
   body.className = "q-text";
-  body.textContent = item.text;
+  fillPrompt(body, item.text);
   const x = document.createElement("button");
   x.type = "button";
   x.className = "q-x";
@@ -1092,6 +1150,10 @@ export class AgentTab implements View {
   private selection: Pick | null = null;
   private pasted: Pasted[] = [];
   private pastedEl: HTMLElement;
+  private comments: Comment[] = [];
+  private commentsEl: HTMLElement;
+  // The words the selection bar is offering to act on.
+  private picked: { text: string; range: Range } | null = null;
   // Index into the sent prompts while stepping back with the up arrow, and what was being typed before that.
   private recall = -1;
   private draft = "";
@@ -1122,9 +1184,10 @@ export class AgentTab implements View {
     this.el.className = "agent-host";
     this.el.innerHTML = `
       <div class="transcripts"></div>
-      <button type="button" class="fork-pill" hidden>${FORK_ICON}Fork with this</button>
+      <div class="cmt-bar" hidden><button type="button" class="cmt-pill" title="Comment on these words in your next message">${COMMENT_ICON}Comment</button><button type="button" class="fork-pill" title="Start a new conversation from this reply, with these words quoted" hidden>${FORK_ICON}Fork with this</button></div>
       <form class="composer">
         <div class="selection" hidden><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 4-4.5 1.5L7 13z"/></svg><span class="sel-label"></span><span class="sel-text"></span><button type="button" class="sel-x" title="Remove">×</button></div>
+        <div class="cmt-list" hidden></div>
         <div class="pasted" hidden></div>
         <div class="slash" hidden role="listbox"></div>
         <div class="procs" hidden></div>
@@ -1163,9 +1226,19 @@ export class AgentTab implements View {
       }
     });
     const pill = this.el.querySelector<HTMLElement>(".fork-pill")!;
-    pill.addEventListener("mousedown", (e) => e.preventDefault());
+    const bar = this.el.querySelector<HTMLElement>(".cmt-bar")!;
+    // Keeps the words selected through the click.
+    bar.addEventListener("mousedown", (e) => e.preventDefault());
+    // Both take the words as selected at the click: the offer can be a moment behind a drag that just ended.
+    bar.querySelector<HTMLElement>(".cmt-pill")!.onclick = () => {
+      this.onSelect();
+      bar.hidden = true;
+      if (this.picked) this.addComment(this.picked.text, this.picked.range);
+    };
+    this.body.addEventListener("scroll", () => !bar.hidden && this.placeBar(), { capture: true, passive: true });
     pill.onclick = () => {
-      pill.hidden = true;
+      this.onSelect();
+      bar.hidden = true;
       if (pill.dataset.at) this.fork(pill.dataset.at, pill.dataset.quote);
       window.getSelection()?.removeAllRanges();
     };
@@ -1176,6 +1249,7 @@ export class AgentTab implements View {
     this.stopBtn = this.el.querySelector(".stop")!;
     this.attach = this.el.querySelector(".attach")!;
     this.pastedEl = this.el.querySelector(".pasted")!;
+    this.commentsEl = this.el.querySelector(".cmt-list")!;
     this.slashEl = this.el.querySelector(".slash")!;
     this.procsEl = this.el.querySelector(".procs")!;
     this.el.querySelector<HTMLButtonElement>(".cact")!.onclick = () => this.toggleProcs(this.procsEl.hidden);
@@ -1698,6 +1772,7 @@ export class AgentTab implements View {
       relay.agent.reset(this.task.id, this.conv);
       const sent = s.sent;
       dropConv(this.conv);
+      this.clearComments();
       const fresh = session(this.task, this.conv);
       fresh.loaded = true;
       fresh.sent = sent;
@@ -1759,7 +1834,7 @@ export class AgentTab implements View {
     f.fork = { from: this.conv, at, parentTitle, parentProvider: s.provider === "cursor" ? "cursor" : undefined };
     // The fork starts on the parent's model but is not bound to its agent: its first message picks Claude or Cursor.
     f.model = s.model ?? resolveModel(s);
-    if (quote) f.draft = quote.trim().split("\n").map((l) => `> ${l}`).join("\n") + "\n\n";
+    if (quote) f.draft = quoteLines(quote) + "\n\n";
     document.dispatchEvent(new CustomEvent("relay:newagent", { detail: { el: this.el, conv: r.conv } }));
     refreshForkChips(this.task.id);
   }
@@ -1769,16 +1844,22 @@ export class AgentTab implements View {
     document.dispatchEvent(new CustomEvent("relay:openconv", { detail }));
     return detail.found;
   }
-  // Selecting words in a finished reply offers to fork from that reply with the words quoted.
+  // Selecting words in the conversation offers to comment on them, and in a finished reply also to fork from it.
   private onSelect = () => {
+    const bar = this.el.querySelector<HTMLElement>(".cmt-bar")!;
     const pill = this.el.querySelector<HTMLElement>(".fork-pill")!;
     const sel = window.getSelection();
-    const text = sel && !sel.isCollapsed ? sel.toString().trim() : "";
-    const node = text && sel!.rangeCount ? sel!.getRangeAt(0).commonAncestorContainer : null;
-    const msg = node ? ((node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(".msg.assistant") ?? null) : null;
+    const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
+    const text = range ? sel!.toString().trim() : "";
     const s = session(this.task, this.conv);
+    const node = range?.commonAncestorContainer;
+    this.picked = null;
+    if (!text || !node || !s.transcript.contains(node) || s.queueEl.contains(node)) return void (bar.hidden = true);
+    const quote = text.length > QUOTE_MAX ? `${text.slice(0, QUOTE_MAX)} ...` : text;
+    this.picked = { text: quote, range: range!.cloneRange() };
+    const msg = (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(".msg.assistant");
     let at: string | undefined;
-    if (msg && s.transcript.contains(msg)) {
+    if (msg) {
       // The fork point is the end of the reply the words are in: the first fork row after them.
       for (const row of s.transcript.querySelectorAll<HTMLElement>("[data-fork-at]"))
         if (msg.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) {
@@ -1786,15 +1867,71 @@ export class AgentTab implements View {
           break;
         }
     }
-    if (!at) return void (pill.hidden = true);
-    const rect = sel!.getRangeAt(0).getBoundingClientRect();
-    const host = this.el.getBoundingClientRect();
-    pill.hidden = false;
-    pill.style.left = `${Math.max(8, Math.min(rect.left - host.left + rect.width / 2 - 60, host.width - 140))}px`;
-    pill.style.top = `${Math.max(8, rect.top - host.top - 36)}px`;
-    pill.dataset.at = at;
-    pill.dataset.quote = text.slice(0, 2000);
+    pill.hidden = !at;
+    pill.dataset.at = at || "";
+    pill.dataset.quote = quote;
+    this.placeBar();
   };
+  // Above the selected words, inside the pane, and gone while they are scrolled out of view.
+  private placeBar() {
+    const bar = this.el.querySelector<HTMLElement>(".cmt-bar")!;
+    const rect = this.picked?.range.getBoundingClientRect();
+    const view = this.body.getBoundingClientRect();
+    bar.hidden = !rect;
+    if (!rect) return;
+    bar.style.visibility = rect.bottom < view.top || rect.top > view.bottom ? "hidden" : "";
+    const host = this.el.getBoundingClientRect();
+    bar.style.left = `${Math.max(8, Math.min(rect.left - host.left + (rect.width - bar.offsetWidth) / 2, host.width - bar.offsetWidth - 8))}px`;
+    bar.style.top = `${Math.max(8, rect.top - host.top - bar.offsetHeight - 6)}px`;
+  }
+  // A comment waits above the box, next to the words it is about, and goes out with the next message.
+  private addComment(quote: string, range: Range) {
+    const el = document.createElement("div");
+    el.className = "cmt-row";
+    el.innerHTML = `${COMMENT_ICON}<div class="cmt-main"><button type="button" class="cmt-quote" title="Show in the conversation"></button><textarea rows="1" placeholder="Add a comment" aria-label="Comment"></textarea></div><button type="button" class="cmt-x" title="Remove">×</button>`;
+    el.querySelector(".cmt-quote")!.textContent = quote.replace(/\s+/g, " ");
+    const ta = el.querySelector("textarea")!;
+    const c: Comment = { quote, range, el, ta };
+    el.querySelector<HTMLElement>(".cmt-quote")!.onclick = () => range.startContainer.parentElement?.scrollIntoView({ block: "center" });
+    el.querySelector<HTMLElement>(".cmt-x")!.onclick = () => this.dropComment(c);
+    ta.addEventListener("input", () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    });
+    // Enter finishes the comment and moves to the box, where Enter sends. Escape also drops one left empty.
+    ta.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        this.input.focus();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (ta.value.trim()) this.input.focus();
+        else this.dropComment(c);
+      }
+    });
+    this.comments.push(c);
+    commentMarks.add(range);
+    this.commentsEl.append(el);
+    this.commentsEl.hidden = false;
+    this.sync();
+    ta.focus();
+    el.scrollIntoView({ block: "nearest" });
+  }
+  private dropComment(c: Comment) {
+    this.clearComments([c]);
+    this.sync();
+    this.input.focus();
+  }
+  private clearComments(list = this.comments) {
+    for (const c of list) {
+      commentMarks.delete(c.range);
+      c.el.remove();
+    }
+    this.comments = this.comments.filter((c) => !list.includes(c));
+    this.commentsEl.hidden = !this.comments.length;
+  }
   // Claude Code keeps the whole conversation on disk, so a reopened tab replays it from there.
   private async restore(s: Session) {
     // Main remembers which agent a saved conversation belongs to.
@@ -1919,6 +2056,7 @@ export class AgentTab implements View {
     if (this.cmpOn && !this.selection) this.input.placeholder = compareMode() === "research" ? `Have ${n} models research it and check each other` : compareBuilds() ? `Have ${n} models build it` : `Ask ${n} models, read only`;
     else if (crewSays && !this.selection) this.input.placeholder = crewSays;
     else if (!this.selection && s.cmpAsk) this.input.placeholder = "Ask about the answers above";
+    if (this.comments.length && !this.selection) this.input.placeholder = `Add a message, or press Enter to ${running ? "queue" : "send"} your comment${this.comments.length > 1 ? "s" : ""}`;
     // Context size and plan limits come from Claude Code; Cursor does not report them.
     this.el.querySelector<HTMLElement>(".cctx")!.hidden = providerOf(pick) === "cursor";
     // The count is what Claude is looking after beyond the conversation itself: running tasks and processes it left behind.
@@ -1993,19 +2131,22 @@ export class AgentTab implements View {
     this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
   }
   private async send() {
-    const text = this.input.value.trim() || (this.pasted.length ? "See the attached image." : "");
-    if (!text) return;
+    const typed = this.input.value.trim() || (this.pasted.length && !this.comments.length ? "See the attached image." : "");
+    if (!typed && !this.comments.length) return;
     this.closeSlash();
     const s = session(this.task, this.conv);
-    if (s.sent[s.sent.length - 1] !== text) s.sent.push(text);
+    if (typed && s.sent[s.sent.length - 1] !== typed) s.sent.push(typed);
     this.recall = -1;
-    if (this.localCommand(text)) {
+    if (this.localCommand(typed)) {
       this.input.value = "";
       this.grow();
       return;
     }
     // A slash command goes to Claude Code exactly as typed: the browser tab and picked element would end up in its arguments.
-    const isCommand = SLASH_COMMAND.test(text);
+    // Comments wait for the next message for the same reason.
+    const isCommand = SLASH_COMMAND.test(typed);
+    const text = isCommand ? typed : withComments(typed, this.comments);
+    if (!isCommand) this.clearComments();
     if (!s.title) {
       s.title = titleOf(text);
       this.onTitle();
@@ -2047,6 +2188,7 @@ export class AgentTab implements View {
   }
   dispose() {
     this.offAgentChange();
+    this.clearComments();
     this.crew.dispose();
     clearInterval(this.procTimer);
     this.toggleProcs(false);
@@ -2067,8 +2209,16 @@ export class AgentTab implements View {
     dropConv(this.conv);
   }
   private selTimer: any;
+  private selText = "";
   private onSelectSoon = () => {
+    // A reply being written puts the same selection back on every frame, which must not keep pushing this out.
+    const text = window.getSelection()?.toString() || "";
+    if (this.selTimer && text === this.selText) return;
+    this.selText = text;
     clearTimeout(this.selTimer);
-    this.selTimer = setTimeout(this.onSelect, 120);
+    this.selTimer = setTimeout(() => {
+      this.selTimer = undefined;
+      this.onSelect();
+    }, 120);
   };
 }

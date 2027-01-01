@@ -415,8 +415,26 @@ kbd{font-family:var(--mono);font-size:11px;color:var(--mut)}
 .fork-cut::before,.fork-cut::after{content:"";flex:1;height:1px;background:var(--acc-line)}
 /* What a fork inherited from its parent reads as background. */
 .transcript:has(>.fork-cut)>:not(.fork-from,.fork-cut,.queue):has(~.fork-cut){opacity:.6}
-.fork-pill{position:absolute;z-index:5;display:flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:8px;background:var(--panel-solid);border:1px solid var(--line-2);box-shadow:var(--shadow);font-size:12px;color:var(--acc)}
-.fork-pill:hover{background:var(--acc-soft)}
+/* What selecting words in the conversation offers. */
+.cmt-bar{position:absolute;z-index:5;display:flex;padding:2px;border-radius:9px;background:var(--panel-solid);border:1px solid var(--line-2);box-shadow:var(--shadow);white-space:nowrap}
+.cmt-bar button{display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:6px;font-size:12px;color:var(--ink)}
+.cmt-bar button .ico{color:var(--acc)}
+.cmt-bar button:hover{background:var(--acc-soft);color:var(--acc)}
+::highlight(relay-comment){background-color:var(--find-bg)}
+/* Comments waiting to go out with the next message. */
+.cmt-list{display:flex;flex-direction:column;max-height:min(260px,36vh);overflow-y:auto;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--panel-solid)}
+.cmt-list .cmt-row{display:flex;align-items:flex-start;gap:9px;padding:8px 8px 6px 12px;flex:none}
+.cmt-list .cmt-row+.cmt-row{border-top:1px solid var(--line)}
+.cmt-list .cmt-row>.ico{color:var(--acc);margin-top:2px}
+.cmt-list .cmt-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.cmt-list .cmt-quote{display:block;max-width:100%;text-align:left;font-size:12px;line-height:18px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cmt-list .cmt-quote:hover{color:var(--ink)}
+.cmt-list .cmt-main textarea{flex:none;width:100%;padding:3px 0;font-size:13px;max-height:120px}
+.cmt-list .cmt-x{flex:none;color:var(--mut);font-size:15px;line-height:1;padding:2px 5px;border-radius:4px}
+.cmt-list .cmt-x:hover{color:var(--ink);background:var(--hover)}
+.cmt-quoted{margin:8px 0 4px;padding-left:10px;border-left:2px solid var(--acc-line);color:var(--mut);font-size:12.5px;line-height:1.5;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.cmt-quoted.lead{margin-top:0}
+.cmt-quoted.open{-webkit-line-clamp:none}
 .error{font-family:var(--mono);font-size:12px;color:var(--bad);white-space:pre-wrap}
 .thinking{font-size:12.5px;color:var(--mut)}
 .thinking::after{content:"";display:inline-block;width:1.5ch;animation:dots 1.2s steps(4,end) infinite}
