@@ -234,6 +234,14 @@ console.log("the chart of a swarm");
   check("it is redrawn by itself to the end", await until(() => sw.views()[0].status === "done" && !/so far/.test(read())), read().slice(0, 200));
   check("leader and worker counts are right, without the leader's own subagents", read().includes(">500 tokens<") && read().includes(">1k tokens<") && (read().match(/>2 steps</g) || []).length === 2 && read().includes("Sonnet 5.6"), read().match(/>[^<]*(tokens|steps?)</g)?.join());
   check("none of it is sent to the window", !JSON.stringify(sw.views()).includes("marks"));
+  // Another swarm at work must not keep redrawing this one: an open chart would reload every few seconds.
+  const stat = (await import("node:fs")).statSync;
+  await sw.tool(sw.leadKey("t", "c9"), "swarm_research", { title: "Other", task: "look" });
+  const poke = async (ms) => { for (let t = 0; t < ms; t += 250) { sw.leadEvent("c9", msg(1)); await new Promise((r) => setTimeout(r, 250)); } };
+  await poke(5000);
+  const drawnAt = stat(at1).mtimeMs;
+  await poke(5000);
+  check("a finished chart is left alone while another swarm works", stat(at1).mtimeMs === drawnAt && sw.busy("c9"));
   await sw.close(id);
   check("clearing the swarm keeps the chart", existsSync(at1) && !(await sw.chart(id)).ok);
   sw.shutdown();

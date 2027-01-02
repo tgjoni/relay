@@ -148,11 +148,16 @@ export function createSwarms(host: Host) {
       save();
       host.publish(views());
     }, 120);
-    // Every finished swarm gets its chart, and one that was opened early is kept up to date.
-    for (const s of swarms) if ((charted.has(s.id) || s.status === "done") && !chartTimers.has(s.id)) chartTimers.set(s.id, setTimeout(() => {
-      chartTimers.delete(s.id);
-      if (byId(s.id)) saveChart(s).catch((e) => console.error(`[swarm] chart: ${e.message}`));
-    }, 4000));
+    // A chart that was opened early is kept up to date. A finished swarm gets one last drawing and is then left alone.
+    for (const s of swarms) {
+      if (s.status === "active") drawn.delete(s.id);
+      if (chartTimers.has(s.id) || (s.status === "active" ? !charted.has(s.id) : s.status !== "done" || drawn.has(s.id))) continue;
+      if (s.status === "done") drawn.add(s.id);
+      chartTimers.set(s.id, setTimeout(() => {
+        chartTimers.delete(s.id);
+        if (byId(s.id)) saveChart(s).catch((e) => console.error(`[swarm] chart: ${e.message}`));
+      }, 4000));
+    }
   }
   const active = (conv: string) => swarms.find((s) => s.conv === conv && s.status === "active");
   const byId = (id: string) => swarms.find((s) => s.id === id && s.status !== "closed");
@@ -799,6 +804,8 @@ export function createSwarms(host: Host) {
   // ---- the chart ----
   // Swarms whose chart page exists. It is redrawn while the swarm goes on, and a tab showing it follows the file.
   const charted = new Set<string>();
+  // Finished swarms whose last drawing is done or on its way.
+  const drawn = new Set<string>();
   const chartTimers = new Map<string, NodeJS.Timeout>();
   const chartName = (s: Swarm) => `${dayOf(s.startedAt)}-${s.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/(^-|-$)/g, "") || "swarm"}-${s.id}`;
   async function chartOf(s: Swarm): Promise<Chart> {
@@ -984,6 +991,7 @@ export function createSwarms(host: Host) {
     // The last chance to keep it: what the workers did goes with the swarm.
     await saveChart(s).catch(() => {});
     charted.delete(s.id);
+    drawn.delete(s.id);
     swarms = swarms.filter((x) => x !== s);
     changed();
   }
