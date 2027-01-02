@@ -132,10 +132,11 @@ export class CrewPanel {
         this.message = null;
         break;
       case "code": showDiff(a === "result" ? "Changes" : s.workers.find((w) => w.id === a)?.title || "Changes", await run("diff", a)); break;
+      case "chart":
       case "open": {
-        this.busy = a;
+        this.busy = act === "chart" ? act : a;
         this.render();
-        const r = await run("open", a);
+        const r = await run(act, a || undefined);
         this.busy = "";
         if (r && !r.ok) this.note(r.error);
         break;
@@ -217,7 +218,7 @@ export class CrewPanel {
     const title = d.how === "merge" ? `Merged into ${esc(d.branch)}` : `Committed to ${esc(d.branch)}`;
     return (
       `<div class="crew-card" tabindex="-1"><div class="crew-q">${dot(d.busy ? "run" : "ok")}<div><b>${title}</b><p><code>${esc(d.commit.slice(0, 8))}</code> ${esc(s.approval?.message.split("\n")[0] || "")}</p></div>${d.busy ? `<span class="crew-jump">${esc(d.busy)}</span>` : `${d.canUndo ? btn("undo", "Undo") : ""}${btn("close", "Clear", "", "quiet")}`}</div>` +
-      `<div class="crew-facts">${d.pushed ? line("Pushed") : d.canPush ? line("Not pushed. That needs its own OK.", d.busy ? "" : link("push", "Push")) : ""}</div>${d.error ? `<div class="crew-err">${esc(d.error)}</div>` : ""}</div>`
+      `<div class="crew-facts">${d.pushed ? line("Pushed") : d.canPush ? line("Not pushed. That needs its own OK.", d.busy ? "" : link("push", "Push")) : ""}${line("What each worker did, and when", this.chart(s))}</div>${d.error ? `<div class="crew-err">${esc(d.error)}</div>` : ""}</div>`
     );
   }
   // A research panel: which round it is in, and at the end the page with the summary and every report.
@@ -240,17 +241,21 @@ export class CrewPanel {
     const open = this.showDecided;
     return `<div class="crew-box"><button type="button" class="crew-dh" data-act="decided" aria-expanded="${open}"><b>Decided without you</b><span class="grow"></span><span>${s.decided.length}</span><i class="crew-chev${open ? " open" : ""}"></i></button>${open ? s.decided.map((d) => line(esc(d.text), link("change", "Change", d.text))).join("") : ""}</div>`;
   }
+  // There is something to draw once a worker has started.
+  private chart(s: SwarmView): string {
+    return s.workers.some((w) => w.started) ? link("chart", this.busy === "chart" ? "Opening" : "Chart") : "";
+  }
   private workers(s: SwarmView): string {
     if (s.done) return "";
     const n = running(s);
     const bad = s.workers.filter((w) => w.state === "stuck" || w.state === "failed").length;
     const paused = s.workers.filter((w) => w.state === "paused").length;
     const summary = [n ? `${n} working` : "", bad ? plural(bad, "problem") : "", paused ? `${paused} paused` : ""].filter(Boolean).join(", ") || (s.panel ? `${s.workers.filter((w) => w.state === "ready" && !w.role).length} of ${plural(s.workers.filter((w) => !w.role).length, "model")} finished` : s.kind === "research" ? `${s.workers.filter((w) => w.state === "ready").length} of ${plural(s.workers.length, "research worker")} finished` : s.workers.every((w) => w.state === "ready") ? "All parts ready" : "Nothing running");
-    if (!this.dockOpen(s)) return `<button type="button" class="crew-chip" data-act="dock">${dot(bad ? "bad" : n ? "run" : "ok")}<span>${summary}</span><i class="crew-chev"></i></button>`;
+    if (!this.dockOpen(s)) return `<div class="crew-chips"><button type="button" class="crew-chip" data-act="dock">${dot(bad ? "bad" : n ? "run" : "ok")}<span>${summary}</span><i class="crew-chev"></i></button>${this.chart(s)}</div>`;
     // A finished panel has its Clear on the card above.
     const acts = s.panel && s.status === "done" ? "" : `${n ? btn("stop", "Stop all", "", "quiet") : ""}${s.status === "done" ? btn("close", "Clear", "", "quiet") : btn("close", this.armed === "close" ? "Click again to discard" : "Discard", "", "quiet")}`;
     const left = s.leftOut ? line(`${plural(s.leftOut, "file")} you have not committed ${s.leftOut === 1 ? "is" : "are"} not in the workers' copies`, "", "soft") : "";
-    return `<div class="crew-box dock"><div class="crew-dh"><button type="button" class="crew-fold" data-act="dock"><b>${summary}</b><i class="crew-chev open"></i></button><span class="grow"></span>${acts}</div>${left}${s.workers.map((w) => this.row(s, w)).join("")}</div>`;
+    return `<div class="crew-box dock"><div class="crew-dh"><button type="button" class="crew-fold" data-act="dock"><b>${summary}</b><i class="crew-chev open"></i></button><span class="grow"></span>${this.chart(s)}${acts}</div>${left}${s.workers.map((w) => this.row(s, w)).join("")}</div>`;
   }
   private row(s: SwarmView, w: WorkerView): string {
     const reads = s.kind === "research";
@@ -272,7 +277,7 @@ export class CrewPanel {
   private builds(s: SwarmView): string {
     const n = running(s);
     const sel = Math.min(this.tab, s.workers.length - 1);
-    const head = `<div class="crew-dh"><b>${n ? `${n} of ${s.workers.length} still building` : `${s.workers.length} builds of the same request`}</b><span class="crew-title">${esc(s.title)}</span><span class="grow"></span>${n ? btn("stop", "Stop all", "", "quiet") : ""}${btn("close", this.armed === "close" ? "Click again to discard" : "Discard", "", "quiet")}</div>`;
+    const head = `<div class="crew-dh"><b>${n ? `${n} of ${s.workers.length} still building` : `${s.workers.length} builds of the same request`}</b><span class="crew-title">${esc(s.title)}</span><span class="grow"></span>${this.chart(s)}${n ? btn("stop", "Stop all", "", "quiet") : ""}${btn("close", this.armed === "close" ? "Click again to discard" : "Discard", "", "quiet")}</div>`;
     const tabs = `<div class="crew-tabs">${s.workers.map((w, i) => `<button type="button" data-act="tab" data-a="${i}" class="${i === sel ? "on" : ""}">${dot(DOT[w.state])}${esc(w.title)}</button>`).join("")}</div>`;
     const col = (w: WorkerView, i: number) => {
       const best = s.best?.id === w.id;

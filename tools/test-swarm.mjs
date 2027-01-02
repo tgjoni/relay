@@ -183,6 +183,62 @@ console.log("research works in a folder without git");
   again.shutdown();
 }
 
+console.log("the chart of a swarm");
+{
+  const c = await load("swarm-chart");
+  const min = 60_000;
+  const t = c.newTrace();
+  c.openTurn(t, 0); c.openTurn(t, 5); c.mark(t, 10); c.closeTurn(t, false, 20); c.closeTurn(t, true, 30);
+  check("a turn opens and closes once", JSON.stringify(t.turns) === '[{"from":0,"to":20}]' && !t.partial, JSON.stringify(t));
+  c.openTurn(t, 40); c.mark(t, 55); c.closeLost(t);
+  check("a turn lost to a crash ends at its last step", t.turns[1].to === 55 && t.turns[1].bad && t.partial);
+  check("both makers' token counts are read", c.tokensOf({ input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4 }) === 10 && c.tokensOf({ inputTokens: 1, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4 }) === 10 && c.tokensOf(null) === 0);
+  check("model names are readable", c.modelName("claude-opus-5-6") === "Opus 5.6" && c.modelName("claude-haiku-4-5-20251001") === "Haiku 4.5" && c.modelName("claude-opus-5-6[1m]") === "Opus 5.6" && c.modelName("Composer 2.5") === "Composer 2.5");
+  const line = c.timeline([[0, min], [600 * min, 601 * min]], 0);
+  check("a night of nothing is cut out", line.gaps.length === 1 && line.total === 2 * min && line.pos(600.5 * min) === 1.5 * min, JSON.stringify(line.gaps));
+  const at = (s) => new Date(Date.UTC(2027, 0, 1, 0, 0, s)).toISOString();
+  const said = (s, id, n, tool) => ({ type: "assistant", timestamp: at(s), message: { id, model: "claude-sonnet-5-6", usage: { input_tokens: n }, content: tool ? [{ type: "tool_use", name: "Read" }] : [{ type: "text", text: "x" }] } });
+  const old = c.traceFromLines([{ type: "user", timestamp: at(0), message: { content: "go" } }, said(1, "a", 100), said(2, "a", 100, true), { type: "user", timestamp: at(3), message: { content: [{ type: "tool_result" }] } }, said(4, "b", 50), { type: "user", timestamp: at(60), message: { content: "more" } }, said(61, "c", 7)].map((l) => JSON.stringify(l)).join("\n") + "\n{half");
+  check("an old session gives turns, steps and tokens, each message counted once", old.turns.length === 2 && old.marks.length === 1 && old.tokens === 157 && old.model === "claude-sonnet-5-6", JSON.stringify(old));
+  const row = (o) => ({ ...c.newTrace(), title: "A", kind: "worker", born: 0, end: "ok", ...o });
+  const page = (rows, title = "T") => c.chartPage({ title, what: "x", at: 0, rows, now: min, running: false }, "n");
+  const evil = page([row({ title: '</svg><script>alert(1)</script>"', turns: [{ from: 0, to: 5 }], model: "<b>" })], "</title><img src=x onerror=1>");
+  check("text from an agent stays text", !/<script>alert|<img|<b>/.test(evil));
+  const odd = [page([]), page([row({ turns: [] })]), page([row({ turns: [{ from: 5, to: 5 }], marks: [5] })]), page([row({ kind: "lead", turns: [{ from: 0 }], end: "open" }), row({ born: 900, turns: [{ from: 1000 }], marks: Array.from({ length: 5000 }, (_, i) => 1000 + i), end: "open" })])];
+  check("empty, instant and running swarms draw without bad numbers", odd.every((h) => !/NaN|Infinity|undefined/.test(h)));
+
+  // Through the real swarm code: a stand-in for Claude Code that uses two tools.
+  const { createSwarms } = await load("swarm");
+  const stateDir = path.join(tmp, "chart-state"), plain = path.join(tmp, "chart-proj"), fake = path.join(tmp, "fake-chart");
+  for (const d of [stateDir, plain]) mkdirSync(d);
+  writeFileSync(fake, `#!/bin/sh\ncat > /dev/null\necho '{"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet-5-6"}'\necho '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{}},{"type":"tool_use","name":"Read","input":{}}]}}'\nsleep 1\necho '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":1000,"output_tokens":200}}'\n`, { mode: 0o755 });
+  const opened = [], keys = [];
+  const host = {
+    stateDir, home: path.join(tmp, "nohome"), guardScript: "/none", cwd: () => plain, claude: () => fake, cursor: () => null, cursorPlugin: () => null, cursorTool: () => ({ name: "", input: {} }),
+    mcpServer: (_t, key) => (keys.includes(key) || keys.push(key), {}), leadBusy: () => false, wake: () => {}, publish: () => {}, notify: () => {}, capture: async () => null, openTab: (_t, url) => opened.push(url), closeTabs: () => {},
+  };
+  const until = async (f) => { for (let i = 0; i < 80 && !f(); i++) await new Promise((r) => setTimeout(r, 100)); return !!f(); };
+  const sw = createSwarms(host), lead = sw.leadKey("t", "c");
+  await sw.tool(lead, "swarm_research", { title: "Part one", task: "look" });
+  const id = sw.views()[0].id;
+  const msg = (n) => ({ type: "assistant", message: { id: "m1", model: "claude-opus-5-6", usage: { input_tokens: n }, content: n > 300 ? [{ type: "tool_use", name: "x", input: {} }] : [] } });
+  sw.leadEvent("c", msg(300)); sw.leadEvent("c", msg(500)); sw.leadEvent("c", { ...msg(9000), parent_tool_use_id: "sub" }); sw.leadEvent("other", msg(9000)); sw.leadEvent("c", { type: "result" });
+  await until(() => keys.length === 1);
+  const live = await sw.chart(id);
+  const at1 = decodeURIComponent(opened[0]?.split("?f=")[1] || ""), read = () => (existsSync(at1) ? readFileSync(at1, "utf8") : "");
+  check("it opens while the swarm runs", live.ok && /so far/.test(read()) && read().includes("Opus 5.6"), JSON.stringify(live));
+  check("the chart is private to the user", (await import("node:fs")).statSync(at1).mode % 512 === 0o600);
+  await sw.tool(keys[0], "report", { findings: "found it" });
+  await until(() => sw.views()[0].workers[0].state === "ready");
+  sw.leadIdle("c");
+  check("it is redrawn by itself to the end", await until(() => sw.views()[0].status === "done" && !/so far/.test(read())), read().slice(0, 200));
+  check("leader and worker counts are right, without the leader's own subagents", read().includes(">500 tokens<") && read().includes(">1k tokens<") && (read().match(/>2 steps</g) || []).length === 2 && read().includes("Sonnet 5.6"), read().match(/>[^<]*(tokens|steps?)</g)?.join());
+  check("none of it is sent to the window", !JSON.stringify(sw.views()).includes("marks"));
+  await sw.close(id);
+  check("clearing the swarm keeps the chart", existsSync(at1) && !(await sw.chart(id)).ok);
+  sw.shutdown();
+}
+
 console.log("a research panel");
 {
   const { createSwarms } = await load("swarm");

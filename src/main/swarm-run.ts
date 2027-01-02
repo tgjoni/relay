@@ -99,7 +99,8 @@ export async function startApp(profile: string, cwd: string, cmd: string, again 
 }
 
 // done: text is everything the turn said, tail only its last message (a Cursor turn's text also holds what it said between tool calls).
-export type TurnEvents = { session: (id: string) => void; step: (name: string, input: any) => void; done: (error: string | null, text: string, tail: string) => void };
+// model and used are for the chart: which model it says it is, and the tokens of the whole turn (null when it did not say).
+export type TurnEvents = { session: (id: string) => void; model?: (name: string) => void; used?: (usage: any) => void; step: (name: string, input: any) => void; done: (error: string | null, text: string, tail: string) => void };
 // One Claude Code turn, or one Cursor turn, translated to the same three events. The process ends with the turn; the next one resumes the session.
 export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args: string[]; prompt: string; cwd: string; profile: string; env?: Record<string, string>; cursorTool: (key: string, args: any) => { name: string; input: any } }, on: TurnEvents): ChildProcess {
   const [bin, args] = boxed(opts.profile, opts.bin, opts.provider === "cursor" ? [...opts.args, "--", opts.prompt] : opts.args);
@@ -126,7 +127,10 @@ export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args
       buf = buf.slice(nl + 1);
       let ev: any;
       try { ev = JSON.parse(l); } catch { continue; }
-      if (ev.type === "system" && ev.subtype === "init" && ev.session_id) on.session(ev.session_id);
+      if (ev.type === "system" && ev.subtype === "init" && ev.session_id) {
+        on.session(ev.session_id);
+        if (typeof ev.model === "string") on.model?.(ev.model);
+      }
       else if (ev.type === "assistant") {
         for (const b of ev.message?.content || []) {
           if (b.type === "text" && b.text?.trim()) text = tail = b.text;
@@ -140,6 +144,7 @@ export function runTurn(opts: { provider: "claude" | "cursor"; bin: string; args
         }
       } else if (ev.type === "result") {
         if (typeof ev.result === "string" && ev.result.trim()) text = ev.result;
+        if (!over) on.used?.(ev.usage);
         const bad = ev.is_error || (ev.subtype && ev.subtype !== "success");
         finish(bad ? String(ev.result || ev.subtype || "It stopped with an error.").slice(0, 600) : null);
       }

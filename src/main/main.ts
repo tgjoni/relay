@@ -78,6 +78,7 @@ function stopAgent(conv: string) {
   clearTimeout(a.idleTimer);
   clearTimeout(a.cancelTimer);
   a.child.kill();
+  swarms?.leadGone(conv);
   // Its background agents and commands went with it.
   send("agent:event", { taskId: agentTask.get(conv) || conv, conv, ev: { type: "relay-gone" } });
 }
@@ -1420,6 +1421,7 @@ async function sendToAgent({ taskId, text, browserSlot, context, conv: convIn, i
           send("agent:status", { taskId, conv, status: "running" });
         }
         send("agent:event", { taskId, conv, ev });
+        swarms?.leadEvent(conv, ev);
         if (ev.type === "result") finishTurn();
       } catch {
         send("agent:event", { taskId, conv, ev: { type: "raw", text: line } });
@@ -1856,6 +1858,7 @@ ipcMain.handle("swarm:do", (_e, act: string, id: string, a?: string, b?: string 
     case "close": return swarms.close(id);
     case "open": return swarms.open(id, String(a));
     case "diff": return swarms.diff(id, String(a));
+    case "chart": return swarms.chart(id);
   }
 });
 
